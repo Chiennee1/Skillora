@@ -21,10 +21,12 @@ import com.example.skillora_platform.course.entity.Course;
 import com.example.skillora_platform.course.entity.CourseStatus;
 import com.example.skillora_platform.course.repository.CourseRepository;
 import com.example.skillora_platform.course.service.CoursePermissionService;
+import com.example.skillora_platform.enrollment.entity.EnrollmentStatus;
 import com.example.skillora_platform.enrollment.repository.EnrollmentRepository;
 import com.example.skillora_platform.exception.BusinessException;
 import com.example.skillora_platform.exception.ResourceNotFoundException;
 import com.example.skillora_platform.user.entity.User;
+import com.example.skillora_platform.user.service.InstructorAccessService;
 
 import lombok.RequiredArgsConstructor;
 
@@ -40,6 +42,7 @@ public class CartService {
     private final EnrollmentRepository enrollmentRepository;
     private final CoursePermissionService permissionService;
     private final EntityManager entityManager;
+    private final InstructorAccessService instructorAccessService;
 
     @Transactional(readOnly = true)
     public CartResponse getCart(String actorEmail) {
@@ -53,7 +56,8 @@ public class CartService {
     public CartResponse add(Long courseId, String actorEmail) {
         User actor = permissionService.requireActor(actorEmail);
         Course course = findPurchasableCourse(courseId);
-        if (enrollmentRepository.existsByUserIdAndCourseId(actor.getId(), course.getId())) {
+        if (enrollmentRepository.existsByUserIdAndCourseIdAndStatusNot(
+                actor.getId(), course.getId(), EnrollmentStatus.REFUNDED)) {
             throw new BusinessException("Already enrolled in this course", HttpStatus.CONFLICT);
         }
 
@@ -159,7 +163,7 @@ public class CartService {
     private Course findPurchasableCourse(Long courseId) {
         Course course = courseRepository.findByIdAndDeletedAtIsNull(courseId)
                 .orElseThrow(() -> new ResourceNotFoundException("Course not found with id: " + courseId));
-        if (course.getStatus() != CourseStatus.PUBLISHED) {
+        if (course.getStatus() != CourseStatus.PUBLISHED || !instructorAccessService.canSell(course.getInstructor())) {
             throw new BusinessException("Course is not available for purchase", HttpStatus.BAD_REQUEST);
         }
         return course;

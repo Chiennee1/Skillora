@@ -15,7 +15,9 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultMatcher;
@@ -32,11 +34,14 @@ import com.example.skillora_platform.course.entity.CourseStatus;
 import com.example.skillora_platform.course.repository.CourseRepository;
 import com.example.skillora_platform.exception.BusinessException;
 import com.example.skillora_platform.notification.repository.NotificationRepository;
+import com.example.skillora_platform.support.InstructorFixtures;
 import com.example.skillora_platform.user.entity.Role;
 import com.example.skillora_platform.user.entity.RoleName;
 import com.example.skillora_platform.user.entity.User;
 import com.example.skillora_platform.user.entity.UserStatus;
 import com.example.skillora_platform.user.repository.RoleRepository;
+import com.example.skillora_platform.user.repository.EmailVerificationTokenRepository;
+import com.example.skillora_platform.user.repository.InstructorProfileRepository;
 import com.example.skillora_platform.user.repository.UserRepository;
 import com.example.skillora_platform.user.service.JwtService;
 
@@ -55,16 +60,24 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
 @AutoConfigureMockMvc
+@TestPropertySource(properties = "skillora.ai.gemini.questions-per-user-per-day=3")
 class ChatbotIntegrationTest {
 
     private static final String PASSWORD = "Password@123";
 
     @Autowired private MockMvc mockMvc;
     @Autowired private ObjectMapper objectMapper;
+    @Autowired private JdbcTemplate jdbcTemplate;
     @Autowired private JwtService jwtService;
     @Autowired private PasswordEncoder passwordEncoder;
     @Autowired private RoleRepository roleRepository;
     @Autowired private UserRepository userRepository;
+
+    @Autowired
+    private InstructorProfileRepository instructorProfileRepository;
+
+    @Autowired
+    private EmailVerificationTokenRepository emailVerificationTokenRepository;
     @Autowired private CourseRepository courseRepository;
     @Autowired private ChatConversationRepository conversationRepository;
     @Autowired private ChatMessageRepository messageRepository;
@@ -227,6 +240,24 @@ class ChatbotIntegrationTest {
         assertThat(messageRepository.count()).isZero();
     }
 
+    @Test
+    void shouldStopAUserAtTheDailyQuestionLimit() throws Exception {
+        when(geminiClient.generate(anyString(), anyList()))
+                .thenReturn(new GeminiReply("Answer", "gemini-2.5-flash", 5));
+        String question = "{ \"message\": \"Another question\" }";
+        for (int i = 0; i < 3; i++) {
+            postAsk(question, studentToken, status().isCreated());
+        }
+        clearInvocations(geminiClient);
+
+        postAsk(question, studentToken, status().isTooManyRequests());
+        verifyNoInteractions(geminiClient);
+        postAsk(question, otherStudentToken, status().isCreated());
+
+        jdbcTemplate.update("UPDATE chat_messages SET created_at = ?", LocalDateTime.now().minusHours(25));
+        postAsk(question, studentToken, status().isCreated());
+    }
+
     private JsonNode postAsk(String json, String accessToken, ResultMatcher expectedStatus) throws Exception {
         String response = mockMvc.perform(post("/api/v1/chat/ask")
                         .header("Authorization", bearer(accessToken))
@@ -271,7 +302,7 @@ class ChatbotIntegrationTest {
                 .emailVerified(true)
                 .roles(new HashSet<>(Set.of(role)))
                 .build();
-        return userRepository.save(user);
+        return InstructorFixtures.approveIfInstructor(instructorProfileRepository, userRepository.save(user));
     }
 
     private String token(User user) {
@@ -292,6 +323,8 @@ class ChatbotIntegrationTest {
         messageRepository.deleteAll();
         conversationRepository.deleteAll();
         courseRepository.deleteAll();
+        emailVerificationTokenRepository.deleteAll();
+        instructorProfileRepository.deleteAll();
         userRepository.deleteAll();
     }
 }

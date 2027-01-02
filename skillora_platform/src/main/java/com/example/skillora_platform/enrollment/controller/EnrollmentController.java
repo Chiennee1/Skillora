@@ -60,6 +60,25 @@ public class EnrollmentController {
                 enrollmentService.myEnrollments(jwt.getSubject(), status, page, size));
     }
 
+    /** Has no data when the caller does not own the course. */
+    @GetMapping(Constants.ENROLLMENT_API_PREFIX + "/me/courses/{courseId}")
+    @PreAuthorize("isAuthenticated()")
+    public ApiResponse<EnrollmentResponse> myEnrollmentInCourse(
+            @PathVariable("courseId") Long courseId,
+            @AuthenticationPrincipal Jwt jwt
+    ) {
+        return ApiResponse.success(enrollmentService.myEnrollmentInCourse(courseId, jwt.getSubject()).orElse(null));
+    }
+
+    @GetMapping(Constants.ENROLLMENT_API_PREFIX + "/{id}")
+    @PreAuthorize("isAuthenticated()")
+    public ApiResponse<EnrollmentResponse> getEnrollment(
+            @PathVariable("id") Long enrollmentId,
+            @AuthenticationPrincipal Jwt jwt
+    ) {
+        return ApiResponse.success(enrollmentService.getEnrollment(enrollmentId, jwt.getSubject()));
+    }
+
     @GetMapping(Constants.ENROLLMENT_API_PREFIX + "/{id}/progress")
     @PreAuthorize("isAuthenticated()")
     public ApiResponse<List<LessonProgressResponse>> getProgress(
@@ -80,7 +99,7 @@ public class EnrollmentController {
     ) {
         enrollmentService.getEnrollment(enrollmentId, jwt.getSubject());
         return ApiResponse.success("Progress updated",
-                learningProgressService.updateProgress(
+                learningProgressService.updateLearnerProgress(
                         enrollmentId, lessonId, request.getWatchedSeconds(), request.getCompleted()));
     }
 

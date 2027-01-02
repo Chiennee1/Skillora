@@ -83,6 +83,14 @@ export function emptyPage<T>(): PageResponse<T> {
 /* ------------------------------------------------------------------ */
 
 import type {
+  AdminPayout,
+  Certificate,
+  Earnings,
+  Payout,
+  PayoutAccount,
+  PayoutReport,
+  PayoutStatus,
+  RevenueEntry,
   AuthResponse,
   User,
   Profile,
@@ -100,9 +108,13 @@ import type {
   LearningDashboard,
   Cart,
   Order,
+  AdminRefund,
+  Refund,
+  RefundStatus,
   PaymentCreateResponse,
   Quiz,
   QuizAttempt,
+  QuizAnswerInput,
   Assignment,
   AssignmentSubmission,
   NotificationItem,
@@ -118,7 +130,9 @@ import type {
   ChatAskRequest,
   ChatMessage,
   ChatResponse,
+  InstructorApplication,
   InstructorProfile,
+  InstructorReviewStatus,
 } from "@/lib/types";
 
 /* --- Auth --------------------------------------------------------- */
@@ -133,6 +147,11 @@ export const authApi = {
     apiFetch<{ resetToken?: string | null }>("/auth/forgot-password", { method: "POST", body: { email } }),
   resetPassword: (body: { token: string; password: string }) =>
     apiFetch<void>("/auth/reset-password", { method: "POST", body }),
+  verifyEmail: (token: string) => apiFetch<void>("/auth/verify-email", { method: "POST", body: { token } }),
+  resendVerification: () =>
+    apiFetch<{ emailVerified: boolean; verificationToken?: string | null }>("/auth/verify-email/resend", {
+      method: "POST",
+    }),
 };
 
 /* --- Profile ------------------------------------------------------ */
@@ -163,19 +182,38 @@ export const learnerApi = {
   dashboard: () => apiFetch<LearningDashboard>("/learning/dashboard"),
   enrollments: (query?: Record<string, unknown>) =>
     apiFetch<PageResponse<Enrollment>>("/enrollments/me", { query: query as ApiOptions["query"] }),
+  enrollment: (enrollmentId: number) => apiFetch<Enrollment>(`/enrollments/${enrollmentId}`),
+  /** Null when this learner does not own the course. */
+  courseEnrollment: async (courseId: number) =>
+    (await apiFetch<Enrollment | undefined>(`/enrollments/me/courses/${courseId}`)) ?? null,
   enrollmentProgress: (enrollmentId: number) =>
     apiFetch<LessonProgress[]>(`/enrollments/${enrollmentId}/progress`),
   markLessonProgress: (enrollmentId: number, lessonId: number, body: Record<string, unknown>) =>
     apiFetch(`/enrollments/${enrollmentId}/lessons/${lessonId}/progress`, { method: "PATCH", body }),
   certificate: (enrollmentId: number) =>
-    apiFetch<{ url?: string }>(`/enrollments/${enrollmentId}/certificate`),
+    apiFetch<Certificate>(`/enrollments/${enrollmentId}/certificate`),
   getLesson: (lessonId: number) => apiFetch<Lesson>(`/lessons/${lessonId}`),
   enroll: (courseId: number) => apiFetch("/courses/" + courseId + "/enroll", { method: "POST" }),
 };
 
 /* --- Commerce ---------------------------------------------------- */
+type CommerceCourseResponse = Omit<WishlistItem, "courseId" | "addedAt"> & { id: number };
+type CommerceItemsResponse = {
+  items: Array<{ course: CommerceCourseResponse; addedAt?: string }>;
+  subtotalAmount: number | string;
+  currency: string;
+};
+
 export const commerceApi = {
-  getCart: () => apiFetch<Cart>("/cart"),
+  getCart: async (): Promise<Cart> => {
+    const cart = await apiFetch<CommerceItemsResponse>("/cart");
+    return {
+      items: cart.items.map(({ course }) => ({ ...course, courseId: course.id })),
+      subtotal: cart.subtotalAmount,
+      total: cart.subtotalAmount,
+      currency: cart.currency,
+    };
+  },
   addToCart: (courseId: number) => apiFetch("/cart/" + courseId, { method: "POST" }),
   removeFromCart: (courseId: number) => apiFetch<void>(`/cart/${courseId}`, { method: "DELETE" }),
   checkout: (body?: { couponCode?: string }) =>
@@ -184,14 +222,19 @@ export const commerceApi = {
     apiFetch<PageResponse<Order>>("/orders/me", { query: query as ApiOptions["query"] }),
   getOrder: (orderId: number) => apiFetch<Order>(`/orders/${orderId}`),
   cancelOrder: (orderId: number) => apiFetch(`/orders/${orderId}/cancel`, { method: "PATCH" }),
+  requestRefund: (orderId: number, orderItemId: number, reason: string) =>
+    apiFetch<Refund>(`/orders/${orderId}/items/${orderItemId}/refund-requests`, { method: "POST", body: { reason } }),
   createPayment: (gateway: "vnpay" | "momo", orderId: number) =>
     apiFetch<PaymentCreateResponse>(`/payments/${gateway}/create`, { method: "POST", body: { orderId } }),
   validateCoupon: (code: string) =>
-    apiFetch<{ valid: boolean; discountType?: string; discountValue?: number | string; message?: string }>(
+    apiFetch<{ code: string; discountAmount: number | string; totalAmount: number | string }>(
       "/coupons/validate",
       { method: "POST", body: { code } },
     ),
-  getWishlist: () => apiFetch<WishlistItem[]>("/wishlist"),
+  getWishlist: async (): Promise<WishlistItem[]> => {
+    const wishlist = await apiFetch<Pick<CommerceItemsResponse, "items">>("/wishlist");
+    return wishlist.items.map(({ course, addedAt }) => ({ ...course, courseId: course.id, addedAt }));
+  },
   addToWishlist: (courseId: number) => apiFetch("/wishlist/" + courseId, { method: "POST" }),
   removeFromWishlist: (courseId: number) => apiFetch<void>(`/wishlist/${courseId}`, { method: "DELETE" }),
 };
@@ -199,8 +242,9 @@ export const commerceApi = {
 /* --- Quiz / Assignment ------------------------------------------- */
 export const practiceApi = {
   getQuiz: (quizId: number) => apiFetch<Quiz>(`/quizzes/${quizId}`),
-  submitQuiz: (quizId: number, answers: Array<{ questionId: number; selectedOptionIds: number[] }>) =>
-    apiFetch<QuizAttempt>(`/quizzes/${quizId}/submit`, { method: "POST", body: { answers } }),
+  startQuiz: (quizId: number) => apiFetch<QuizAttempt>(`/quizzes/${quizId}/attempts/start`, { method: "POST" }),
+  submitQuiz: (quizId: number, attemptId: number, answers: QuizAnswerInput[]) =>
+    apiFetch<QuizAttempt>(`/quizzes/${quizId}/submit`, { method: "POST", body: { attemptId, answers } }),
   getAttempts: (quizId: number) => apiFetch<QuizAttempt[]>(`/quizzes/${quizId}/attempts`),
   getAssignment: (assignmentId: number) => apiFetch<Assignment>(`/assignments/${assignmentId}`),
   submitAssignment: (assignmentId: number, body: { content?: string; fileUrl?: string }) =>
@@ -243,8 +287,20 @@ export const chatApi = {
 
 /* --- Instructor -------------------------------------------------- */
 export const instructorApi = {
+  myApplication: () => apiFetch<InstructorApplication>("/instructors/me/application"),
+  updateApplication: (body: { title: string; expertise: string }) =>
+    apiFetch<InstructorApplication>("/instructors/me/application", { method: "PUT", body }),
+  /* Earnings */
+  earnings: () => apiFetch<Earnings>("/instructors/me/earnings"),
+  earningsEntries: (page: number) =>
+    apiFetch<PageResponse<RevenueEntry>>("/instructors/me/earnings/entries", { query: { page, size: 20 } }),
+  payouts: (page: number) => apiFetch<PageResponse<Payout>>("/instructors/me/payouts", { query: { page, size: 20 } }),
+  savePayoutAccount: (body: { bankName: string; accountNumber: string; accountHolder: string }) =>
+    apiFetch<PayoutAccount>("/instructors/me/payout-account", { method: "PUT", body }),
   myCourses: (query?: Record<string, unknown>) =>
     apiFetch<PageResponse<CourseSummary>>("/courses/me", { query: query as ApiOptions["query"] }),
+  /** Courses per status. A status without courses is missing. */
+  myCourseCounts: () => apiFetch<Record<string, number>>("/courses/me/counts"),
   createCourse: (body: Record<string, unknown>) =>
     apiFetch<Course>("/courses", { method: "POST", body }),
   updateCourse: (courseId: number, body: Record<string, unknown>) =>
@@ -305,7 +361,9 @@ export const instructorApi = {
     apiFetch<PageResponse<AssignmentSubmission>>(`/assignments/${assignmentId}/submissions`, {
       query: query as ApiOptions["query"],
     }),
-  gradeSubmission: (submissionId: number, body: { status: string; score: number; feedback: string }) =>
+  gradeSubmission: (submissionId: number, body:
+    { status: "GRADED"; score: number; passed: boolean; feedback: string }
+    | { status: "RETURNED"; feedback: string }) =>
     apiFetch(`/submissions/${submissionId}/grade`, { method: "PATCH", body }),
 };
 
@@ -325,6 +383,39 @@ export const adminApi = {
   getUser: (userId: number) => apiFetch<AdminUser>(`/admin/users/${userId}`),
   updateUserStatus: (userId: number, status: string) =>
     apiFetch(`/admin/users/${userId}/status`, { method: "PATCH", body: { status } }),
+  /* Instructor review */
+  instructors: (status: InstructorReviewStatus) =>
+    apiFetch<PageResponse<InstructorApplication>>("/admin/instructors", { query: { status, page: 0, size: 100 } }),
+  approveInstructor: (userId: number) =>
+    apiFetch<InstructorApplication>(`/admin/instructors/${userId}/approve`, { method: "PATCH" }),
+  rejectInstructor: (userId: number, reason: string) =>
+    apiFetch<InstructorApplication>(`/admin/instructors/${userId}/reject`, { method: "PATCH", body: { reason } }),
+  suspendInstructor: (userId: number, reason: string) =>
+    apiFetch<InstructorApplication>(`/admin/instructors/${userId}/suspend`, { method: "PATCH", body: { reason } }),
+  /* Refunds */
+  refunds: (status: RefundStatus, page: number) =>
+    apiFetch<PageResponse<AdminRefund>>("/admin/refunds", { query: { status, page, size: 20 } }),
+  refundableOrder: (orderId: number) => apiFetch<Order>(`/admin/refunds/orders/${orderId}`),
+  createRefund: (orderItemId: number, reason: string) =>
+    apiFetch<AdminRefund>("/admin/refunds", { method: "POST", body: { orderItemId, reason } }),
+  approveRefund: (refundId: number) =>
+    apiFetch<AdminRefund>(`/admin/refunds/${refundId}/approve`, { method: "PATCH" }),
+  rejectRefund: (refundId: number, reason: string) =>
+    apiFetch<AdminRefund>(`/admin/refunds/${refundId}/reject`, { method: "PATCH", body: { reason } }),
+  completeRefund: (refundId: number, reference: string) =>
+    apiFetch<AdminRefund>(`/admin/refunds/${refundId}/complete`, { method: "PATCH", body: { reference } }),
+  /* Payouts */
+  payouts: (status: PayoutStatus, page: number) =>
+    apiFetch<PageResponse<AdminPayout>>("/admin/payouts", { query: { status, page, size: 20 } }),
+  payoutReport: () => apiFetch<PayoutReport[]>("/admin/payouts/report"),
+  payoutEntries: (payoutId: number, page: number) =>
+    apiFetch<PageResponse<RevenueEntry>>(`/admin/payouts/${payoutId}/entries`, { query: { page, size: 20 } }),
+  approvePayout: (payoutId: number) =>
+    apiFetch<AdminPayout>(`/admin/payouts/${payoutId}/approve`, { method: "PATCH" }),
+  returnPayout: (payoutId: number, reason: string) =>
+    apiFetch<AdminPayout>(`/admin/payouts/${payoutId}/return`, { method: "PATCH", body: { reason } }),
+  completePayout: (payoutId: number, reference: string) =>
+    apiFetch<AdminPayout>(`/admin/payouts/${payoutId}/complete`, { method: "PATCH", body: { reference } }),
   /* Courses */
   courses: (query?: Record<string, unknown>) =>
     apiFetch<PageResponse<AdminCourse>>("/admin/courses", { query: query as ApiOptions["query"] }),

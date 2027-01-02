@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.jupiter.api.AfterEach;
@@ -17,6 +18,9 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.example.skillora_platform.payout.repository.RevenueEntryRepository;
+import com.example.skillora_platform.support.AuditJson;
 import com.example.skillora_platform.admin.repository.AuditLogRepository;
 import com.example.skillora_platform.assignment.repository.AssignmentRepository;
 import com.example.skillora_platform.assignment.repository.AssignmentSubmissionRepository;
@@ -44,11 +48,14 @@ import com.example.skillora_platform.enrollment.repository.LessonProgressReposit
 import com.example.skillora_platform.notification.repository.NotificationRepository;
 import com.example.skillora_platform.review.repository.ReviewLikeRepository;
 import com.example.skillora_platform.review.repository.ReviewRepository;
+import com.example.skillora_platform.support.InstructorFixtures;
 import com.example.skillora_platform.user.entity.Role;
 import com.example.skillora_platform.user.entity.RoleName;
 import com.example.skillora_platform.user.entity.User;
 import com.example.skillora_platform.user.entity.UserStatus;
 import com.example.skillora_platform.user.repository.RoleRepository;
+import com.example.skillora_platform.user.repository.EmailVerificationTokenRepository;
+import com.example.skillora_platform.user.repository.InstructorProfileRepository;
 import com.example.skillora_platform.user.repository.UserRepository;
 import com.example.skillora_platform.user.service.JwtService;
 
@@ -67,10 +74,17 @@ class CourseVersionIntegrationTest {
     private static final String PASSWORD = "Password@123";
 
     @Autowired private MockMvc mockMvc;
+    @Autowired private ObjectMapper objectMapper;
     @Autowired private JwtService jwtService;
     @Autowired private PasswordEncoder passwordEncoder;
     @Autowired private RoleRepository roleRepository;
     @Autowired private UserRepository userRepository;
+
+    @Autowired
+    private InstructorProfileRepository instructorProfileRepository;
+
+    @Autowired
+    private EmailVerificationTokenRepository emailVerificationTokenRepository;
     @Autowired private CourseRepository courseRepository;
     @Autowired private CourseVersionRepository courseVersionRepository;
     @Autowired private SectionRepository sectionRepository;
@@ -87,6 +101,7 @@ class CourseVersionIntegrationTest {
     @Autowired private WishlistRepository wishlistRepository;
     @Autowired private CouponRepository couponRepository;
     @Autowired private OrderRepository orderRepository;
+    @Autowired private RevenueEntryRepository revenueEntryRepository;
     @Autowired private OrderItemRepository orderItemRepository;
     @Autowired private PaymentTransactionRepository paymentTransactionRepository;
     @Autowired private NotificationRepository notificationRepository;
@@ -168,17 +183,19 @@ class CourseVersionIntegrationTest {
     void shouldRejectPublishedCourseVersionWithReason() throws Exception {
         Course course = createCourse("Rejected Version Course", CourseStatus.PUBLISHED);
         CourseVersion version = createSubmittedVersion(course);
+        String reason = "Needs \"clearer\"\nlearning outcomes";
 
         mockMvc.perform(patch("/api/v1/admin/courses/{courseId}/versions/{versionId}/reject",
                         course.getId(), version.getId())
                         .header("Authorization", bearer(adminToken))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"reason": "Needs clearer learning outcomes"}
-                                """))
+                        .content(objectMapper.writeValueAsString(Map.of("reason", reason))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("REJECTED"))
-                .andExpect(jsonPath("$.data.rejectReason").value("Needs clearer learning outcomes"));
+                .andExpect(jsonPath("$.data.rejectReason").value(reason));
+
+        assertThat(AuditJson.newValues(objectMapper, auditLogRepository.findAll(), "REJECT_COURSE_VERSION")
+                .at("/reason").asText()).isEqualTo(reason);
     }
 
     @Test
@@ -243,7 +260,7 @@ class CourseVersionIntegrationTest {
                 .emailVerified(true)
                 .roles(new HashSet<>(Set.of(role)))
                 .build();
-        return userRepository.save(user);
+        return InstructorFixtures.approveIfInstructor(instructorProfileRepository, userRepository.save(user));
     }
 
     private String token(User user) {
@@ -275,6 +292,7 @@ class CourseVersionIntegrationTest {
         cartRepository.deleteAll();
         wishlistRepository.deleteAll();
         paymentTransactionRepository.deleteAll();
+        revenueEntryRepository.deleteAll();
         orderItemRepository.deleteAll();
         orderRepository.deleteAll();
         couponRepository.deleteAll();
@@ -282,6 +300,8 @@ class CourseVersionIntegrationTest {
         lessonRepository.deleteAll();
         sectionRepository.deleteAll();
         courseRepository.deleteAll();
+        emailVerificationTokenRepository.deleteAll();
+        instructorProfileRepository.deleteAll();
         userRepository.deleteAll();
     }
 }

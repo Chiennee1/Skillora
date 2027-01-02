@@ -16,10 +16,10 @@ import org.springframework.http.MediaType;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 
 import com.example.skillora_platform.admin.entity.AuditLog;
 import com.example.skillora_platform.admin.repository.AuditLogRepository;
-import com.example.skillora_platform.admin.repository.CourseStatsRepository;
 import com.example.skillora_platform.assignment.repository.AssignmentRepository;
 import com.example.skillora_platform.assignment.repository.AssignmentSubmissionRepository;
 import com.example.skillora_platform.chat.repository.ChatConversationRepository;
@@ -36,6 +36,9 @@ import com.example.skillora_platform.commerce.repository.WishlistRepository;
 import com.example.skillora_platform.course.entity.Course;
 import com.example.skillora_platform.course.entity.CourseLevel;
 import com.example.skillora_platform.course.entity.CourseStatus;
+import com.example.skillora_platform.course.entity.Lesson;
+import com.example.skillora_platform.course.entity.LessonType;
+import com.example.skillora_platform.course.entity.Section;
 import com.example.skillora_platform.course.repository.CourseRepository;
 import com.example.skillora_platform.course.repository.LessonRepository;
 import com.example.skillora_platform.course.repository.SectionRepository;
@@ -45,13 +48,17 @@ import com.example.skillora_platform.enrollment.repository.CourseCertificateRepo
 import com.example.skillora_platform.enrollment.repository.EnrollmentRepository;
 import com.example.skillora_platform.enrollment.repository.LessonProgressRepository;
 import com.example.skillora_platform.notification.repository.NotificationRepository;
+import com.example.skillora_platform.payout.repository.RevenueEntryRepository;
 import com.example.skillora_platform.review.repository.ReviewLikeRepository;
 import com.example.skillora_platform.review.repository.ReviewRepository;
+import com.example.skillora_platform.support.InstructorFixtures;
 import com.example.skillora_platform.user.entity.Role;
 import com.example.skillora_platform.user.entity.RoleName;
 import com.example.skillora_platform.user.entity.User;
 import com.example.skillora_platform.user.entity.UserStatus;
 import com.example.skillora_platform.user.repository.RoleRepository;
+import com.example.skillora_platform.user.repository.EmailVerificationTokenRepository;
+import com.example.skillora_platform.user.repository.InstructorProfileRepository;
 import com.example.skillora_platform.user.repository.UserRepository;
 import com.example.skillora_platform.user.service.JwtService;
 
@@ -77,6 +84,12 @@ class AdminIntegrationTest {
     @Autowired private PasswordEncoder passwordEncoder;
     @Autowired private RoleRepository roleRepository;
     @Autowired private UserRepository userRepository;
+
+    @Autowired
+    private InstructorProfileRepository instructorProfileRepository;
+
+    @Autowired
+    private EmailVerificationTokenRepository emailVerificationTokenRepository;
     @Autowired private CourseRepository courseRepository;
     @Autowired private SectionRepository sectionRepository;
     @Autowired private LessonRepository lessonRepository;
@@ -92,13 +105,13 @@ class AdminIntegrationTest {
     @Autowired private WishlistRepository wishlistRepository;
     @Autowired private CouponRepository couponRepository;
     @Autowired private OrderRepository orderRepository;
+    @Autowired private RevenueEntryRepository revenueEntryRepository;
     @Autowired private OrderItemRepository orderItemRepository;
     @Autowired private PaymentTransactionRepository paymentTransactionRepository;
     @Autowired private NotificationRepository notificationRepository;
     @Autowired private ChatConversationRepository chatConversationRepository;
     @Autowired private ChatMessageRepository chatMessageRepository;
     @Autowired private AuditLogRepository auditLogRepository;
-    @Autowired private CourseStatsRepository courseStatsRepository;
 
     private User admin;
     private User instructor;
@@ -240,6 +253,9 @@ class AdminIntegrationTest {
     @Test
     void shouldApproveCourse() throws Exception {
         Course course = createCourse("Approval Course", CourseStatus.REVIEWING, BigDecimal.ZERO);
+        Section section = sectionRepository.save(Section.builder().course(course).title("Module").published(true).build());
+        lessonRepository.save(Lesson.builder().section(section).title("Intro").slug("intro").type(LessonType.TEXT)
+                .published(true).build());
 
         mockMvc.perform(patch(ADMIN_PREFIX + "/courses/{id}/approve", course.getId())
                         .header("Authorization", bearer(adminToken)))
@@ -348,6 +364,47 @@ class AdminIntegrationTest {
                                 """))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.name").value("Updated name"));
+    }
+
+    @Test
+    void shouldSetKeepAndRemoveCouponLimitPerUser() throws Exception {
+        Coupon coupon = couponRepository.save(Coupon.builder()
+                .code("PER_USER_TEST").name("Per user").discountType(DiscountType.PERCENT)
+                .discountValue(BigDecimal.valueOf(20)).usedCount(3).active(true).build());
+
+        updateCouponAndExpectLimit(coupon.getId(), "{\"maxUsesPerUser\": 2}", 2);
+        updateCouponAndExpectLimit(coupon.getId(), "{\"name\": \"Renamed\"}", 2);
+        updateCouponAndExpectLimit(coupon.getId(), "{\"maxUsesPerUser\": 0}", null);
+        assertThat(couponRepository.findById(coupon.getId()).orElseThrow().getUsedCount()).isEqualTo(3);
+    }
+
+    private void updateCouponAndExpectLimit(Long id, String body, Integer expectedLimit) throws Exception {
+        mockMvc.perform(put(ADMIN_PREFIX + "/coupons/{id}", id)
+                        .header("Authorization", bearer(adminToken))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk());
+        assertThat(couponRepository.findById(id).orElseThrow().getMaxUsesPerUser()).isEqualTo(expectedLimit);
+    }
+
+    @Test
+    void shouldRemoveTotalCouponLimit() throws Exception {
+        Coupon coupon = couponRepository.save(Coupon.builder()
+                .code("TOTAL_TEST").name("Total").discountType(DiscountType.PERCENT)
+                .discountValue(BigDecimal.valueOf(20)).maxUses(5).usedCount(3).active(true).build());
+
+        updateCoupon(coupon.getId(), "{\"name\": \"Renamed\"}").andExpect(status().isOk());
+        assertThat(couponRepository.findById(coupon.getId()).orElseThrow().getMaxUses()).isEqualTo(5);
+        updateCoupon(coupon.getId(), "{\"maxUses\": -1}").andExpect(status().isBadRequest());
+        updateCoupon(coupon.getId(), "{\"maxUses\": 0}").andExpect(status().isOk());
+        assertThat(couponRepository.findById(coupon.getId()).orElseThrow().getMaxUses()).isNull();
+    }
+
+    private ResultActions updateCoupon(Long id, String body) throws Exception {
+        return mockMvc.perform(put(ADMIN_PREFIX + "/coupons/{id}", id)
+                .header("Authorization", bearer(adminToken))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body));
     }
 
     @Test
@@ -481,7 +538,7 @@ class AdminIntegrationTest {
                 .emailVerified(true)
                 .roles(new HashSet<>(Set.of(role)))
                 .build();
-        return userRepository.save(user);
+        return InstructorFixtures.approveIfInstructor(instructorProfileRepository, userRepository.save(user));
     }
 
     private String token(User user) {
@@ -499,7 +556,6 @@ class AdminIntegrationTest {
 
     private void cleanDatabase() {
         auditLogRepository.deleteAll();
-        courseStatsRepository.deleteAll();
         notificationRepository.deleteAll();
         chatMessageRepository.deleteAll();
         chatConversationRepository.deleteAll();
@@ -514,12 +570,15 @@ class AdminIntegrationTest {
         cartRepository.deleteAll();
         wishlistRepository.deleteAll();
         paymentTransactionRepository.deleteAll();
+        revenueEntryRepository.deleteAll();
         orderItemRepository.deleteAll();
         orderRepository.deleteAll();
         couponRepository.deleteAll();
         lessonRepository.deleteAll();
         sectionRepository.deleteAll();
         courseRepository.deleteAll();
+        emailVerificationTokenRepository.deleteAll();
+        instructorProfileRepository.deleteAll();
         userRepository.deleteAll();
     }
 }

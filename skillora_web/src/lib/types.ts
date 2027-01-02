@@ -185,6 +185,14 @@ export type Enrollment = {
   expiresAt?: string | null;
 };
 
+export type Certificate = {
+  certificateCode: string;
+  courseTitle: string;
+  studentName: string;
+  issuedAt?: string | null;
+  pdfUrl?: string | null;
+};
+
 export type LessonProgress = {
   id?: number;
   enrollmentId?: number;
@@ -244,7 +252,153 @@ export type Order = {
   currency?: string;
   failureReason?: string | null;
   createdAt?: string;
-  items?: { courseId: number; title?: string; courseTitleSnapshot?: string; price?: number | string; finalPrice?: number | string }[];
+  paidAt?: string | null;
+  items?: OrderItem[];
+  /** Present when a single order is read. */
+  refunds?: Refund[];
+};
+
+export type OrderItem = {
+  id?: number;
+  courseId: number;
+  title?: string;
+  courseTitleSnapshot?: string;
+  price?: number | string;
+  finalPrice?: number | string;
+  refundEligibility?: RefundEligibility;
+};
+
+export type RefundEligibility = {
+  eligible: boolean;
+  /** Why the learner cannot request a refund. */
+  message?: string | null;
+  deadline?: string | null;
+  openedLessons: number;
+  allowedLessons: number;
+};
+
+export type RefundStatus = "REQUESTED" | "APPROVED" | "REJECTED" | "COMPLETED";
+export type RefundReason = "CHANGE_OF_MIND" | "COURSE_REMOVED" | "PAID_AFTER_CLOSED" | "DUPLICATE_PAYMENT";
+
+export type Refund = {
+  id: number;
+  orderId: number;
+  /** Missing when a whole extra payment is returned. */
+  orderItemId?: number | null;
+  courseTitle?: string | null;
+  reason: RefundReason;
+  status: RefundStatus;
+  amount: number | string;
+  currency: string;
+  customerNote?: string | null;
+  adminNote?: string | null;
+  gatewayRefundReference?: string | null;
+  createdAt?: string;
+  decidedAt?: string | null;
+  completedAt?: string | null;
+};
+
+export type AdminRefund = {
+  refund: Refund;
+  customerName: string;
+  customerEmail: string;
+  orderStatus: string;
+  paidAt?: string | null;
+  gateway?: string | null;
+  gatewayTransactionId?: string | null;
+  openedLessons?: number | null;
+  totalLessons?: number | null;
+  /** Set only while a change-of-mind request waits for a decision. */
+  currentOpenedLessons?: number | null;
+  allowedLessons?: number | null;
+};
+
+export type RevenueEntry = {
+  id: number;
+  type: "SALE" | "REFUND";
+  courseTitle: string;
+  currency: string;
+  grossAmount: number;
+  platformFee: number;
+  gatewayFee: number;
+  taxAmount: number;
+  netAmount: number;
+  platformFeePercent: number;
+  /** A sale can be paid out from this moment. */
+  availableAt: string;
+  payoutId?: number | null;
+  createdAt: string;
+};
+
+export type EarningsBalance = {
+  currency: string;
+  inRefundWindow: number;
+  /** Negative after a refund of money that was already paid out. */
+  ready: number;
+  beingPaid: number;
+  paid: number;
+};
+
+export type PayoutAccount = {
+  bankName: string | null;
+  accountEnding: string;
+  accountHolder: string | null;
+  updatedAt?: string | null;
+};
+
+export type Earnings = {
+  balances: EarningsBalance[];
+  platformFeePercent: number;
+  gatewayFeePercent: number;
+  taxPercent: number;
+  refundWindowDays: number;
+  nextClosingDate: string;
+  payoutAccount?: PayoutAccount | null;
+};
+
+export type PayoutStatus = "PENDING" | "APPROVED" | "PAID";
+
+export type Payout = {
+  id: number;
+  /** First day of the month this payout is for. */
+  periodStart: string;
+  amount: number;
+  currency: string;
+  status: PayoutStatus;
+  returnedReason?: string | null;
+  transferReference?: string | null;
+  createdAt: string;
+  approvedAt?: string | null;
+  paidAt?: string | null;
+};
+
+export type AdminPayout = {
+  payout: Payout;
+  instructorId: number;
+  instructorName: string;
+  instructorEmail: string;
+  accountStatus: string;
+  reviewStatus?: InstructorReviewStatus | null;
+  /** Null until the instructor has entered a complete account. */
+  payee?: { bankName: string; accountNumber: string; accountHolder: string } | null;
+  payeeUpdatedAt?: string | null;
+};
+
+export type PayoutReport = {
+  currency: string;
+  gross: number;
+  platformFee: number;
+  gatewayFee: number;
+  tax: number;
+  instructorShare: number;
+  notClosed: number;
+  pending: number;
+  approved: number;
+  paid: number;
+  /** Anything but zero means a sale or refund is missing from the ledger. */
+  orderDifference: number;
+  /** Anything but zero means a payout does not match its ledger lines. */
+  payoutDifference: number;
 };
 
 export type PaymentCreateResponse = {
@@ -266,6 +420,7 @@ export type Quiz = {
   passingScore?: number;
   timeLimitMins?: number | null;
   maxAttempts?: number | null;
+  questionCount?: number;
   questions?: Question[];
   createdAt?: string;
   updatedAt?: string;
@@ -302,7 +457,16 @@ export type QuizAttempt = {
   passed?: boolean;
   startedAt?: string;
   submittedAt?: string;
+  status: "IN_PROGRESS" | "SUBMITTED" | "EXPIRED";
+  deadlineAt?: string | null;
+  serverTime: string;
   answers?: QuizAttemptAnswer[];
+};
+
+export type QuizAnswerInput = {
+  questionId: number;
+  selectedOptionIds?: number[];
+  textAnswer?: string;
 };
 
 export type QuizAttemptAnswer = {
@@ -338,6 +502,7 @@ export type AssignmentSubmission = {
   content?: string | null;
   fileUrl?: string | null;
   score?: number | null;
+  passed?: boolean | null;
   feedback?: string | null;
   submittedAt?: string;
   gradedAt?: string | null;
@@ -350,7 +515,8 @@ export type AssignmentSubmission = {
 export type NotificationItem = {
   id: number;
   title?: string;
-  message: string;
+  content?: string;
+  message?: string;
   type?: string | null;
   linkUrl?: string | null;
   entityType?: string | null;
@@ -424,6 +590,7 @@ export type Coupon = {
   type?: string;
   value?: number | string;
   maxUses?: number | null;
+  maxUsesPerUser?: number | null;
   usedCount?: number;
   minOrderAmount?: number | string | null;
   startsAt?: string | null;
@@ -501,6 +668,21 @@ export type UserProfile = {
   instructorTitle?: string | null;
   instructorExpertise?: string | null;
   createdAt?: string;
+};
+
+export type InstructorReviewStatus = "PENDING" | "APPROVED" | "REJECTED" | "SUSPENDED";
+
+export type InstructorApplication = {
+  userId: number;
+  fullName: string;
+  email: string;
+  emailVerified: boolean;
+  title?: string | null;
+  expertise?: string | null;
+  status: InstructorReviewStatus;
+  reviewReason?: string | null;
+  submittedAt?: string | null;
+  reviewedAt?: string | null;
 };
 
 export type InstructorProfile = {

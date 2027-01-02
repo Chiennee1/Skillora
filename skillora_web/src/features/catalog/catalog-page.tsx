@@ -1,33 +1,36 @@
 "use client";
 
 import * as React from "react";
-import Image from "next/image";
+import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
-import { Search, SlidersHorizontal, X } from "lucide-react";
+import { ArrowRight, SlidersHorizontal, X } from "lucide-react";
 
+import { HeroCast, Mascot } from "@/components/art";
 import { CourseCard } from "@/components/course-card";
-import { MarketplaceLayout } from "@/components/marketplace-layout";
 import { EmptyState, ErrorState } from "@/components/data-state";
-import { Badge } from "@/components/ui/badge";
+import { MarketplaceLayout } from "@/components/marketplace-layout";
+import { Pager } from "@/components/pager";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { courseApi, emptyPage } from "@/lib/api";
+import { useDebounce } from "@/hooks/use-debounce";
+import { authApi, courseApi, emptyPage } from "@/lib/api";
 import { PAGE_SIZE } from "@/lib/config";
+import { formatLevel } from "@/lib/format";
 import { queryKeys } from "@/lib/query-keys";
-import { cn } from "@/lib/utils";
 import type { Category, CourseLevel, CourseSummary } from "@/lib/types";
 
 const levels: { label: string; value: CourseLevel | "ALL" }[] = [
-  { label: "All levels", value: "ALL" },
+  { label: "Any level", value: "ALL" },
   { label: "Beginner", value: "BEGINNER" },
   { label: "Intermediate", value: "INTERMEDIATE" },
   { label: "Advanced", value: "ADVANCED" },
-  { label: "All levels course", value: "ALL_LEVELS" },
+  { label: "All levels", value: "ALL_LEVELS" },
 ];
 
 const sortOptions = [
@@ -38,150 +41,97 @@ const sortOptions = [
   { label: "Price: High to Low", value: "price,desc" },
 ];
 
-function useDebounce<T>(value: T, delay: number): T {
-  const [debounced, setDebounced] = React.useState(value);
-  React.useEffect(() => {
-    const timer = setTimeout(() => setDebounced(value), delay);
-    return () => clearTimeout(timer);
-  }, [value, delay]);
-  return debounced;
+type Filters = { search: string; level: string; categoryId: string; sort: string; page: number };
+
+const emptyFilters: Filters = { search: "", level: "ALL", categoryId: "ALL", sort: "createdAt,desc", page: 0 };
+
+function readFilters(params: URLSearchParams): Filters {
+  const page = Number(params.get("page"));
+  return {
+    search: params.get("search") ?? emptyFilters.search,
+    level: params.get("level") ?? emptyFilters.level,
+    categoryId: params.get("categoryId") ?? emptyFilters.categoryId,
+    sort: params.get("sort") ?? emptyFilters.sort,
+    page: Number.isInteger(page) && page > 0 ? page : 0,
+  };
 }
 
-function FilterPanel({
-  search,
-  setSearch,
-  level,
-  setLevel,
-  categoryId,
-  setCategoryId,
-  sort,
-  setSort,
-  categories,
-}: {
-  search: string;
-  setSearch: (value: string) => void;
-  level: string;
-  setLevel: (value: string) => void;
-  categoryId: string;
-  setCategoryId: (value: string) => void;
-  sort: string;
-  setSort: (value: string) => void;
-  categories: Category[];
-}) {
+function writeFilters(filters: Filters) {
+  const params = new URLSearchParams();
+  for (const key of ["search", "level", "categoryId", "sort", "page"] as const) {
+    if (filters[key] !== emptyFilters[key]) params.set(key, String(filters[key]));
+  }
+  return params.toString();
+}
+
+function FilterFields({ filters, onChange }: { filters: Filters; onChange: (change: Partial<Filters>) => void }) {
+  const id = React.useId();
   return (
-    <div className="grid gap-5">
-      <div className="grid gap-2">
-        <Label htmlFor="filter-search" className="text-xs font-bold text-foreground">Search keywords</Label>
-        <div className="relative group/input">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground group-focus-within/input:text-primary transition-colors" />
-          <Input
-            id="filter-search"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search keywords..."
-            className="h-10 pl-9 text-xs"
-          />
-        </div>
+    <>
+      <div className="grid min-w-0 flex-1 gap-2">
+        <Label htmlFor={`${id}-search`}>Search keywords</Label>
+        <Input
+          id={`${id}-search`}
+          value={filters.search}
+          onChange={(event) => onChange({ search: event.target.value })}
+          placeholder="Search keywords..."
+        />
       </div>
-      <div className="grid gap-2">
-        <Label className="text-xs font-bold text-foreground">Course Level</Label>
-        <Select value={level} onValueChange={setLevel}>
-          <SelectTrigger className="h-10 text-xs"><SelectValue /></SelectTrigger>
+      <div className="grid gap-2 md:w-44">
+        <Label htmlFor={`${id}-level`}>Level</Label>
+        <Select value={filters.level} onValueChange={(level) => onChange({ level })}>
+          <SelectTrigger id={`${id}-level`} className="w-full">
+            <SelectValue />
+          </SelectTrigger>
           <SelectContent>
             {levels.map((item) => (
-              <SelectItem key={item.value} value={item.value} className="text-xs">
+              <SelectItem key={item.value} value={item.value}>
                 {item.label}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
       </div>
-      <div className="grid gap-2">
-        <Label className="text-xs font-bold text-foreground">Category</Label>
-        <Select value={categoryId} onValueChange={setCategoryId}>
-          <SelectTrigger className="h-10 text-xs"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="ALL" className="text-xs">All categories</SelectItem>
-            {categories.map((category) => (
-              <SelectItem key={category.id} value={String(category.id)} className="text-xs">
-                {category.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-      <div className="grid gap-2">
-        <Label className="text-xs font-bold text-foreground">Sort order</Label>
-        <Select value={sort} onValueChange={setSort}>
-          <SelectTrigger className="h-10 text-xs"><SelectValue /></SelectTrigger>
+      <div className="grid gap-2 md:w-48">
+        <Label htmlFor={`${id}-sort`}>Sort by</Label>
+        <Select value={filters.sort} onValueChange={(sort) => onChange({ sort })}>
+          <SelectTrigger id={`${id}-sort`} className="w-full">
+            <SelectValue />
+          </SelectTrigger>
           <SelectContent>
             {sortOptions.map((item) => (
-              <SelectItem key={item.value} value={item.value} className="text-xs">
+              <SelectItem key={item.value} value={item.value}>
                 {item.label}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
       </div>
-    </div>
+    </>
   );
 }
 
-function HeroSection({ onSearch }: { onSearch: (value: string) => void }) {
-  const [value, setValue] = React.useState("");
-
-  const handleSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
-    onSearch(value);
-  };
-
+function HeroSection() {
   return (
-    <section className="hero-gradient relative overflow-hidden text-white">
-      <div className="absolute inset-0 bg-[linear-gradient(to_right,rgba(255,255,255,0.035)_1px,transparent_1px),linear-gradient(to_bottom,rgba(255,255,255,0.035)_1px,transparent_1px)] bg-[size:3.25rem_3.25rem] [mask-image:radial-gradient(ellipse_68%_58%_at_50%_0%,#000_68%,transparent_100%)]" />
-
-      <div className="relative z-10 mx-auto max-w-[1400px] px-4 py-12 md:px-6 md:py-[4.5rem] lg:py-20">
-        <div className="grid items-center gap-10 lg:grid-cols-[minmax(0,1fr)_460px] xl:grid-cols-[minmax(0,1fr)_520px]">
-          <div className="space-y-6 text-center lg:text-left">
-            <Badge className="border border-white/14 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/15">
-              Skillora marketplace
-            </Badge>
-            <h1 className="max-w-[11ch] text-4xl font-black leading-[0.98] tracking-[-0.055em] text-balance md:text-6xl lg:text-7xl">
-              Skills for your future
-            </h1>
-            <p className="mx-auto max-w-[48ch] text-base leading-7 text-white/78 md:text-lg lg:mx-0">
-              Find production-ready courses, practice with structure, and keep every learning path moving.
-            </p>
-            <form onSubmit={handleSubmit} className="mx-auto flex max-w-2xl flex-col gap-2 rounded-[--radius-card] border border-white/15 bg-white/10 p-2 shadow-2xl backdrop-blur sm:flex-row lg:mx-0">
-              <div className="group/search relative flex-1">
-                <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors group-focus-within/search:text-primary" />
-                <Input
-                  value={value}
-                  onChange={(event) => setValue(event.target.value)}
-                  placeholder="What do you want to learn today?"
-                  className="h-12 rounded-[calc(var(--radius-card)-0.25rem)] border-0 bg-white pl-11 text-foreground shadow-none focus-visible:ring-2 focus-visible:ring-teal-300/70"
-                />
-              </div>
-              <Button type="submit" size="lg" className="h-12 rounded-[calc(var(--radius-card)-0.25rem)] border-none bg-teal-300 px-7 font-bold text-teal-950 shadow-none transition-colors duration-200 hover:bg-teal-200 sm:w-auto">
-                Search
-              </Button>
-            </form>
-          </div>
-
-          <div className="course-card relative hidden aspect-[4/3] w-full overflow-hidden rounded-[--radius-panel] border border-white/16 bg-white/8 p-2 shadow-2xl backdrop-blur-md lg:block">
-            <div className="relative h-full overflow-hidden rounded-[calc(var(--radius-panel)-0.5rem)]">
-              <Image
-                src="/hero.png"
-                alt="Skillora online learning lifestyle illustration"
-                fill
-                priority
-                sizes="(min-width: 1280px) 520px, (min-width: 1024px) 460px, 100vw"
-                className="course-card-image object-cover"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/30 via-transparent to-white/5" />
-            </div>
-          </div>
-        </div>
+    <section
+      aria-label="Discover Skillora"
+      className="sticker sticker-gold sunburst flex flex-col-reverse items-center gap-2 rounded-[var(--radius-panel)] px-5 pt-7 pb-8 text-center md:flex-row md:justify-between md:gap-5 md:px-[5%] md:py-10 md:text-left"
+    >
+      <div className="md:w-[49%]">
+        <h1 className="text-[clamp(2.05rem,9.4vw,2.75rem)] leading-[1.12] font-extrabold tracking-[-0.06em] md:text-[clamp(2.4rem,4.5vw,4rem)]">
+          Skills for your <span className="brush brush-enter">next chapter.</span>
+        </h1>
+        <p className="mx-auto mt-4 max-w-[36ch] text-base leading-7 text-[#423447] md:mx-0 md:mt-5 md:text-[17px]">
+          Learn something new, put it into practice, and make your next move with confidence.
+        </p>
+        <Button asChild variant="ink" size="lg" className="group/cta mt-6 -rotate-[1.5deg]">
+          <a href="#courses">
+            Explore courses
+            <ArrowRight aria-hidden="true" className="transition-transform duration-200 group-hover/cta:translate-x-1" />
+          </a>
+        </Button>
       </div>
+      <HeroCast className="cast-enter w-[min(92%,21rem)] shrink-0 md:w-1/2" />
     </section>
   );
 }
@@ -196,33 +146,17 @@ function CategoryChips({
   onSelect: (id: string) => void;
 }) {
   return (
-    <div className="flex gap-2 overflow-x-auto pb-4 pt-2 md:flex-wrap md:overflow-visible">
-      <Badge
-        variant={selected === "ALL" ? "default" : "outline"}
-        className={cn(
-          "shrink-0 cursor-pointer transition-all duration-200 px-3.5 py-1 text-xs font-semibold rounded-full border-border/70",
-          selected === "ALL"
-            ? "bg-primary text-primary-foreground hover:bg-primary/95 shadow-sm"
-            : "bg-background hover:bg-muted text-muted-foreground hover:text-foreground"
-        )}
-        onClick={() => onSelect("ALL")}
-      >
-        All Fields
-      </Badge>
-      {categories.map((category) => (
-        <Badge
+    <div role="group" className="flex flex-wrap gap-2.5" aria-label="Course categories">
+      {[{ id: "ALL", name: "All fields" }, ...categories.map((c) => ({ id: String(c.id), name: c.name }))].map((category) => (
+        <button
           key={category.id}
-          variant={selected === String(category.id) ? "default" : "outline"}
-          className={cn(
-            "shrink-0 cursor-pointer transition-all duration-200 px-3.5 py-1 text-xs font-semibold rounded-full border-border/70",
-            selected === String(category.id)
-              ? "bg-primary text-primary-foreground hover:bg-primary/95 shadow-sm"
-              : "bg-background hover:bg-muted text-muted-foreground hover:text-foreground"
-          )}
-          onClick={() => onSelect(String(category.id))}
+          type="button"
+          aria-pressed={selected === category.id}
+          onClick={() => onSelect(category.id)}
+          className="min-h-11 rounded-full border-[1.7px] border-stroke bg-card px-4 text-[13px] font-extrabold shadow-[1px_2px_0_var(--shade)] transition-[translate,background-color] duration-150 hover:-translate-y-0.5 hover:bg-muted active:translate-y-0.5 aria-pressed:animate-stick aria-pressed:bg-gold aria-pressed:text-coal md:min-h-10"
         >
           {category.name}
-        </Badge>
+        </button>
       ))}
     </div>
   );
@@ -230,257 +164,193 @@ function CategoryChips({
 
 function CourseGridSkeleton() {
   return (
-    <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+    <div className={courseGrid} role="status" aria-label="Loading courses">
       {Array.from({ length: 6 }).map((_, i) => (
-        <div key={i} className="space-y-3 rounded-[--radius-card] border p-0 overflow-hidden bg-card">
-          <Skeleton className="aspect-video w-full" />
-          <div className="space-y-2 p-4">
-            <Skeleton className="h-4 w-3/4" />
-            <Skeleton className="h-3 w-1/2" />
-            <Skeleton className="h-3 w-1/3" />
-            <div className="pt-2 flex justify-between">
-              <Skeleton className="h-5 w-20" />
-              <Skeleton className="h-5 w-12" />
-            </div>
-          </div>
+        <div key={i} className="sticker grid gap-3 p-3 pb-5">
+          <Skeleton className="aspect-2/1 w-full" />
+          <Skeleton className="mx-1.5 h-5 w-3/4" />
+          <Skeleton className="mx-1.5 h-4 w-1/2" />
+          <Skeleton className="mx-1.5 mt-3 h-6 w-2/5" />
         </div>
       ))}
     </div>
   );
 }
 
+const courseGrid = "grid gap-6 sm:grid-cols-2 lg:grid-cols-3 lg:gap-7";
+
 export function CatalogPage() {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
-  const initialSearch = searchParams.get("search") ?? "";
-  const initialLevel = searchParams.get("level") ?? "ALL";
-  const initialCategoryId = searchParams.get("categoryId") ?? "ALL";
-  const initialSort = searchParams.get("sort") ?? "createdAt,desc";
-  const initialPage = Number(searchParams.get("page") ?? 0);
+  const urlState = searchParams.toString();
 
-  const [search, setSearch] = React.useState(initialSearch);
-  const [level, setLevel] = React.useState(initialLevel);
-  const [categoryId, setCategoryId] = React.useState(initialCategoryId);
-  const [sort, setSort] = React.useState(initialSort);
-  const [page, setPage] = React.useState(Number.isFinite(initialPage) && initialPage > 0 ? initialPage : 0);
+  const [filters, setFilters] = React.useState(() => readFilters(new URLSearchParams(urlState)));
+  const search = useDebounce(filters.search, 300);
+  const lastInternalUrl = React.useRef(urlState);
 
-  const debouncedSearch = useDebounce(search, 300);
-
+  // The address changed outside this page (header search, category link, Back): follow it.
   React.useEffect(() => {
-    const params = new URLSearchParams();
-    if (debouncedSearch) params.set("search", debouncedSearch);
-    if (level !== "ALL") params.set("level", level);
-    if (categoryId !== "ALL") params.set("categoryId", categoryId);
-    if (sort !== "createdAt,desc") params.set("sort", sort);
-    if (page > 0) params.set("page", String(page));
-    const next = params.toString() ? `${pathname}?${params.toString()}` : pathname;
-    router.replace(next, { scroll: false });
-  }, [categoryId, debouncedSearch, level, page, pathname, router, sort]);
+    if (urlState !== lastInternalUrl.current) setFilters(readFilters(new URLSearchParams(urlState)));
+  }, [urlState]);
 
+  // The person changed a filter: write it to the address.
+  React.useEffect(() => {
+    if (search !== filters.search) return;
+    const params = writeFilters(filters);
+    lastInternalUrl.current = params;
+    router.replace(params ? `${pathname}?${params}` : pathname, { scroll: false });
+  }, [filters, pathname, router, search]);
+
+  const change = (update: Partial<Filters>) => setFilters((current) => ({ ...current, page: 0, ...update }));
+  const clear = () => setFilters(emptyFilters);
+
+  const { data: user } = useQuery({ queryKey: queryKeys.me, queryFn: () => authApi.me(), retry: false });
   const categoriesQuery = useQuery({
     queryKey: queryKeys.categories,
     queryFn: () => courseApi.categories(),
   });
-
   const courseFilters = {
-    search: debouncedSearch || undefined,
-    level: level === "ALL" ? undefined : level,
-    categoryId: categoryId === "ALL" ? undefined : categoryId,
-    page,
+    search: search || undefined,
+    level: filters.level === "ALL" ? undefined : filters.level,
+    categoryId: filters.categoryId === "ALL" ? undefined : filters.categoryId,
+    page: filters.page,
     size: PAGE_SIZE,
-    sort,
+    sort: filters.sort,
   };
-
   const coursesQuery = useQuery({
     queryKey: queryKeys.courses(courseFilters),
     queryFn: () => courseApi.list(courseFilters),
   });
 
   const courses = coursesQuery.data ?? emptyPage<CourseSummary>();
-  const categories = categoriesQuery.data ?? [];
-
-  const resetPage = () => setPage(0);
-
-  const handleHeroSearch = (value: string) => {
-    setSearch(value);
-    resetPage();
-  };
-
-  const activeFilters = [
-    level !== "ALL" && level,
-    categoryId !== "ALL" && categories.find((c) => String(c.id) === categoryId)?.name,
-    debouncedSearch,
-  ].filter(Boolean);
-
-  const filters = (
-    <FilterPanel
-      search={search}
-      setSearch={(value) => { setSearch(value); resetPage(); }}
-      level={level}
-      setLevel={(value) => { setLevel(value); resetPage(); }}
-      categoryId={categoryId}
-      setCategoryId={(value) => { setCategoryId(value); resetPage(); }}
-      sort={sort}
-      setSort={(value) => { setSort(value); resetPage(); }}
-      categories={categories}
-    />
-  );
+  const isFiltered = writeFilters({ ...filters, search }) !== "";
+  const chips: { label: string; reset: Partial<Filters> }[] = [];
+  if (filters.level !== "ALL") chips.push({ label: formatLevel(filters.level), reset: { level: "ALL" } });
+  const category = categoriesQuery.data?.find((item) => String(item.id) === filters.categoryId);
+  if (category) chips.push({ label: category.name, reset: { categoryId: "ALL" } });
+  if (search) chips.push({ label: search, reset: { search: "" } });
 
   return (
     <MarketplaceLayout>
-      <HeroSection onSearch={handleHeroSearch} />
+      {!isFiltered ? <HeroSection /> : null}
 
-      <section className="border-b border-border/70 bg-background/72 backdrop-blur">
-        <div className="mx-auto grid max-w-[1400px] gap-3 px-4 py-4 text-sm md:grid-cols-3 md:px-6">
-          {[
-            ["Structured courses", "Clear outcomes, lessons, quiz and assignment links."],
-            ["Role-aware workspace", "Learners, instructors, and admins each get focused tools."],
-            ["Checkout ready", "Wishlist, cart, coupon, order, and retry flows are wired."],
-          ].map(([title, body]) => (
-            <div key={title} className="rounded-[--radius-card] border border-border/70 bg-card/70 p-4">
-              <p className="font-semibold tracking-tight">{title}</p>
-              <p className="mt-1 text-xs leading-5 text-muted-foreground">{body}</p>
-            </div>
-          ))}
-        </div>
+      <section aria-label="Browse by subject" className="mt-3 grid gap-5">
+        <h2 className="text-[1.75rem] leading-tight font-extrabold md:text-4xl">What will you learn next?</h2>
+        {categoriesQuery.isError ? (
+          <Alert>
+            <AlertTitle>Categories could not be loaded.</AlertTitle>
+            <AlertDescription>
+              <Button size="sm" variant="outline" className="mt-2 bg-white text-coal" onClick={() => categoriesQuery.refetch()}>
+                Retry
+              </Button>
+            </AlertDescription>
+          </Alert>
+        ) : null}
+        <CategoryChips
+          categories={categoriesQuery.data ?? []}
+          selected={filters.categoryId}
+          onSelect={(categoryId) => change({ categoryId })}
+        />
       </section>
 
-      <div className="mx-auto max-w-[1400px] px-4 py-8 md:px-6">
-        {/* Category chips */}
-        {categories.length > 0 ? (
-          <div className="mb-6 overflow-x-auto scrollbar-none pb-2">
-            <CategoryChips
-              categories={categories}
-              selected={categoryId}
-              onSelect={(id) => { setCategoryId(id); resetPage(); }}
+      <section id="courses" className="grid scroll-mt-28 gap-6" aria-label="Course catalog">
+        <div className="hidden items-end gap-4 md:flex">
+          <FilterFields filters={filters} onChange={change} />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+          <div className="mr-auto">
+            <h3 className="text-xl font-extrabold [overflow-wrap:anywhere]">{search ? `Results for "${search}"` : "All courses"}</h3>
+            <p className="text-sm text-muted-foreground" role="status">
+              {coursesQuery.isSuccess
+                ? `${courses.totalElements.toLocaleString("en-US")} ${courses.totalElements === 1 ? "course" : "courses"}`
+                : "Finding courses..."}
+            </p>
+          </div>
+          {chips.map((chip) => (
+            <Button
+              key={chip.label}
+              variant="secondary"
+              size="sm"
+              className="max-w-full rounded-full"
+              aria-label={`Remove ${chip.label} filter`}
+              onClick={() => change(chip.reset)}
+            >
+              <span className="truncate">{chip.label}</span>
+              <X aria-hidden="true" />
+            </Button>
+          ))}
+          {isFiltered && courses.content.length ? (
+            <Button variant="link" size="sm" className="px-1" onClick={clear}>
+              Clear all filters
+            </Button>
+          ) : null}
+          <Sheet>
+            <SheetTrigger asChild>
+              <Button variant="outline" className="md:hidden">
+                <SlidersHorizontal aria-hidden="true" /> Filters
+              </Button>
+            </SheetTrigger>
+            <SheetContent className="w-[min(21rem,calc(100vw-2rem))]">
+              <SheetHeader>
+                <SheetTitle>Filters</SheetTitle>
+                <SheetDescription>Find a course that fits your goals.</SheetDescription>
+              </SheetHeader>
+              <div className="grid gap-5">
+                <FilterFields filters={filters} onChange={change} />
+              </div>
+            </SheetContent>
+          </Sheet>
+        </div>
+
+        {coursesQuery.isLoading ? <CourseGridSkeleton /> : null}
+        {coursesQuery.isError ? (
+          <ErrorState message={(coursesQuery.error as Error).message} onRetry={() => coursesQuery.refetch()} />
+        ) : null}
+        {coursesQuery.isSuccess && !courses.content.length ? (
+          <EmptyState
+            title="No courses found"
+            message="Try a different keyword or clear your filters to explore more courses."
+            action={
+              <Button variant="outline" onClick={clear}>
+                Clear all filters
+              </Button>
+            }
+          />
+        ) : null}
+        {courses.content.length > 0 ? (
+          <div>
+            <div className={courseGrid}>
+              {courses.content.map((course, index) => (
+                <CourseCard key={course.id} course={course} priority={index < 3} />
+              ))}
+            </div>
+            <Pager
+              page={courses}
+              onPageChange={(page) => {
+                setFilters((current) => ({ ...current, page }));
+                document.getElementById("courses")?.scrollIntoView();
+              }}
             />
           </div>
         ) : null}
+      </section>
 
-        {/* Results header */}
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-border/50 pb-5">
-          <div className="flex items-center gap-3">
-            <h2 className="text-xl font-bold tracking-tight text-foreground">
-              {debouncedSearch
-                ? `Results for "${debouncedSearch}"`
-                : "All courses"}
-            </h2>
-            {coursesQuery.isSuccess ? (
-              <span className="rounded-[--radius-button] bg-muted/70 px-2.5 py-1 text-sm font-semibold text-muted-foreground/80">
-                {courses.totalElements.toLocaleString()} result{courses.totalElements !== 1 ? "s" : ""}
-              </span>
-            ) : null}
+      {!user || user.roles.includes("INSTRUCTOR") ? (
+        <section className="sticker sticker-lilac mt-6 flex flex-wrap items-center gap-x-6 gap-y-4 p-5 md:px-7">
+          <Mascot who="owl" className="w-20 md:w-24" />
+          <div className="min-w-0 flex-1 basis-56">
+            <h2 className="text-xl font-extrabold md:text-2xl">Share what you know</h2>
+            <p className="mt-1 text-sm leading-6 text-[#4a415f]">Turn your experience into a course and help someone take their next step.</p>
           </div>
-          <div className="flex items-center gap-2">
-            {/* Active filter badges */}
-            {activeFilters.map((filter) => (
-              <Badge key={String(filter)} variant="secondary" className="gap-1.5 px-2.5 py-0.5 text-xs rounded-md border-0 bg-primary/10 text-primary">
-                {String(filter)}
-                <X
-                  className="h-3.5 w-3.5 cursor-pointer hover:text-foreground transition-colors"
-                  onClick={() => {
-                    if (filter === debouncedSearch) setSearch("");
-                    if (filter === level) setLevel("ALL");
-                    const matchedCategory = categories.find((c) => c.name === filter);
-                    if (matchedCategory) setCategoryId("ALL");
-                    resetPage();
-                  }}
-                />
-              </Badge>
-            ))}
-            {activeFilters.length > 0 || sort !== "createdAt,desc" ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-xs font-semibold text-muted-foreground hover:text-foreground"
-                onClick={() => {
-                  setSearch("");
-                  setLevel("ALL");
-                  setCategoryId("ALL");
-                  setSort("createdAt,desc");
-                  setPage(0);
-                }}
-              >
-                Clear all filters
-              </Button>
-            ) : null}
-            {/* Mobile filter */}
-            <Sheet>
-              <SheetTrigger asChild>
-                <Button variant="outline" size="sm" className="md:hidden">
-                  <SlidersHorizontal className="mr-2 h-4 w-4" />
-                  Filters
-                </Button>
-              </SheetTrigger>
-              <SheetContent>
-                <SheetTitle>Filters</SheetTitle>
-                <div className="mt-6">{filters}</div>
-              </SheetContent>
-            </Sheet>
-          </div>
-        </div>
-
-        {/* Main grid with sidebar */}
-        <div className="grid gap-8 md:grid-cols-[250px_1fr]">
-          {/* Desktop filter sidebar */}
-          <aside className="panel-ring hidden h-fit rounded-[--radius-card] bg-card/86 p-5 md:block sticky-purchase">
-            <h3 className="text-sm font-bold text-foreground mb-4 pb-2 border-b border-border/40">Filters</h3>
-            {filters}
-          </aside>
-
-          {/* Course grid */}
-          <section>
-            {coursesQuery.isLoading ? <CourseGridSkeleton /> : null}
-            {coursesQuery.isError ? (
-              <ErrorState
-                message={(coursesQuery.error as Error).message}
-                onRetry={() => coursesQuery.refetch()}
-              />
-            ) : null}
-            {coursesQuery.isSuccess && courses.content.length === 0 ? (
-              <EmptyState
-                title="No courses found"
-                message="Try adjusting the filters or searching for a different topic."
-              />
-            ) : null}
-            {courses.content.length > 0 ? (
-              <>
-                <div className="grid items-stretch gap-6 sm:grid-cols-2 lg:grid-cols-3">
-                  {courses.content.map((course, index) => (
-                    <CourseCard key={course.id} course={course} priority={index < 3} />
-                  ))}
-                </div>
-                <div className="mt-8 flex items-center justify-between gap-3 border-t border-border/40 pt-6">
-                  <p className="text-xs font-semibold text-muted-foreground/80">
-                    Showing Page {courses.page + 1} of {Math.max(courses.totalPages, 1)}
-                  </p>
-                  <div className="flex gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="text-xs h-9 font-semibold"
-                      disabled={courses.first}
-                      onClick={() => setPage((value) => Math.max(0, value - 1))}
-                    >
-                      Previous
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="text-xs h-9 font-semibold"
-                      disabled={courses.last}
-                      onClick={() => setPage((value) => value + 1)}
-                    >
-                      Next
-                    </Button>
-                  </div>
-                </div>
-              </>
-            ) : null}
-          </section>
-        </div>
-      </div>
+          <Button asChild className="max-sm:w-full">
+            <Link href={user ? "/instructor" : "/register"}>
+              Start teaching <ArrowRight aria-hidden="true" />
+            </Link>
+          </Button>
+        </section>
+      ) : null}
     </MarketplaceLayout>
   );
 }

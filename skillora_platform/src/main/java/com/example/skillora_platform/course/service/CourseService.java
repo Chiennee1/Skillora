@@ -1,5 +1,7 @@
 package com.example.skillora_platform.course.service;
 
+import java.util.stream.Collectors;
+import java.util.Map;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.Comparator;
@@ -36,9 +38,11 @@ import com.example.skillora_platform.course.entity.CourseStatus;
 import com.example.skillora_platform.course.repository.CategoryRepository;
 import com.example.skillora_platform.course.repository.CourseRepository;
 import com.example.skillora_platform.course.spec.CourseSpecifications;
+import com.example.skillora_platform.enrollment.service.LearningAccessService;
 import com.example.skillora_platform.exception.BusinessException;
 import com.example.skillora_platform.exception.ResourceNotFoundException;
 import com.example.skillora_platform.user.entity.User;
+import com.example.skillora_platform.user.service.InstructorAccessService;
 
 import lombok.RequiredArgsConstructor;
 
@@ -48,12 +52,15 @@ public class CourseService {
 
     private static final String DEFAULT_LANGUAGE = "vi";
     private static final String DEFAULT_CURRENCY = "VND";
+    private static final Set<String> SORTABLE = Set.of("createdAt", "totalEnrollments", "avgRating", "price");
 
     private final CourseRepository courseRepository;
     private final CategoryRepository categoryRepository;
     private final CoursePermissionService permissionService;
     private final CoursePublishingReadinessService publishingReadinessService;
     private final EntityManager entityManager;
+    private final InstructorAccessService instructorAccessService;
+    private final LearningAccessService learningAccessService;
 
     @Transactional(readOnly = true)
     @Cacheable(
@@ -76,12 +83,22 @@ public class CourseService {
     }
 
     @Transactional(readOnly = true)
-    public PageResponse<CourseSummaryResponse> listMine(String actorEmail, int page, int size, String sort) {
+    public PageResponse<CourseSummaryResponse> listMine(
+            String actorEmail, CourseStatus status, int page, int size, String sort) {
         User actor = permissionService.requireInstructorOrAdmin(actorEmail);
-        Page<CourseSummaryResponse> courses = courseRepository
-                .findByInstructorAndDeletedAtIsNull(actor, pageable(page, size, sort))
-                .map(this::toSummaryResponse);
-        return PageResponse.from(courses);
+        Pageable pageable = pageable(page, size, sort);
+        Page<Course> courses = status == null
+                ? courseRepository.findByInstructorAndDeletedAtIsNull(actor, pageable)
+                : courseRepository.findByInstructorAndStatusAndDeletedAtIsNull(actor, status, pageable);
+        return PageResponse.from(courses.map(this::toSummaryResponse));
+    }
+
+    @Transactional(readOnly = true)
+    public Map<CourseStatus, Long> countMine(String actorEmail) {
+        User actor = permissionService.requireInstructorOrAdmin(actorEmail);
+        return courseRepository.countByStatusForInstructor(actor.getId()).stream()
+                .collect(Collectors.toMap(CourseRepository.StatusCount::getStatus,
+                        CourseRepository.StatusCount::getTotal));
     }
 
     @Transactional(readOnly = true)
@@ -97,7 +114,9 @@ public class CourseService {
         }
 
         User actor = permissionService.requireActor(actorEmail);
-        permissionService.requireOwnerOrAdmin(course, actor);
+        if (!learningAccessService.keepsArchivedCourse(actor, course)) {
+            permissionService.requireOwnerOrAdmin(course, actor);
+        }
         return toResponse(course);
     }
 
@@ -109,7 +128,7 @@ public class CourseService {
     public CourseResponse create(CourseCreateRequest request, String actorEmail) {
         User actor = permissionService.requireInstructorOrAdmin(actorEmail);
         User instructor = resolveInstructor(actor, request.getInstructorId());
-        validatePricing(request.getPrice(), request.getDiscountPrice());
+        validatePricing(request.getPrice(), request.getDiscountPrice(), request.getCurrency());
 
         Course course = Course.builder()
                 .instructor(instructor)
@@ -145,9 +164,8 @@ public class CourseService {
     public CourseResponse update(Long id, CourseUpdateRequest request, String actorEmail) {
         Course course = findActiveCourse(id);
         User actor = permissionService.requireInstructorOrAdmin(actorEmail);
-        permissionService.requireOwnerOrAdmin(course, actor);
-        requireVersionFlowForPublishedCourse(course, actor);
-        validatePricing(request.getPrice(), request.getDiscountPrice());
+        permissionService.requireEditable(course, actor);
+        validatePricing(request.getPrice(), request.getDiscountPrice(), request.getCurrency());
 
         course.setTitle(request.getTitle().trim());
         course.setSlug(generateUniqueSlug(request.getTitle(), id));
@@ -179,6 +197,11 @@ public class CourseService {
         Course course = findActiveCourse(id);
         User actor = permissionService.requireInstructorOrAdmin(actorEmail);
         permissionService.requireOwnerOrAdmin(course, actor);
+        if (!permissionService.isAdmin(actor) && learningAccessService.hasLearners(id)) {
+            throw new BusinessException(
+                    "This course has learners. Archive it to stop selling, or ask an admin to remove it",
+                    HttpStatus.CONFLICT);
+        }
         course.setDeletedAt(LocalDateTime.now());
         courseRepository.save(course);
     }
@@ -201,7 +224,8 @@ public class CourseService {
                     "Only DRAFT or REJECTED courses can be submitted for review, current: " + course.getStatus(),
                     HttpStatus.CONFLICT);
         }
-        publishingReadinessService.requirePublishedVideoLessonsReady(course.getId());
+        instructorAccessService.requireCanPublish(course.getInstructor());
+        publishingReadinessService.requireReadyForReview(course.getId());
 
         course.setStatus(CourseStatus.REVIEWING);
         course.setPublishedAt(null);
@@ -250,14 +274,6 @@ public class CourseService {
         return instructor;
     }
 
-    private void requireVersionFlowForPublishedCourse(Course course, User actor) {
-        if (course.getStatus() == CourseStatus.PUBLISHED && !permissionService.isAdmin(actor)) {
-            throw new BusinessException(
-                    "Published courses must be changed through a course version draft",
-                    HttpStatus.CONFLICT);
-        }
-    }
-
     private void applyRequirements(Course course, List<String> requirements) {
         course.getRequirements().clear();
         if (requirements == null) {
@@ -301,11 +317,19 @@ public class CourseService {
         return categories;
     }
 
-    private void validatePricing(BigDecimal price, BigDecimal discountPrice) {
+    private void validatePricing(BigDecimal price, BigDecimal discountPrice, String currency) {
         BigDecimal effectivePrice = defaultMoney(price);
+        if (DEFAULT_CURRENCY.equalsIgnoreCase(defaultString(currency, DEFAULT_CURRENCY))
+                && (!isWhole(effectivePrice) || discountPrice != null && !isWhole(discountPrice))) {
+            throw new BusinessException("VND prices must be whole numbers", HttpStatus.BAD_REQUEST);
+        }
         if (discountPrice != null && discountPrice.compareTo(effectivePrice) > 0) {
             throw new BusinessException("Discount price cannot be greater than price", HttpStatus.BAD_REQUEST);
         }
+    }
+
+    private boolean isWhole(BigDecimal amount) {
+        return amount.stripTrailingZeros().scale() <= 0;
     }
 
     private Pageable pageable(int page, int size, String sort) {
@@ -319,7 +343,11 @@ public class CourseService {
             return Sort.by(Sort.Direction.DESC, "createdAt");
         }
         String[] parts = sort.split(",");
-        String property = parts[0].isBlank() ? "createdAt" : parts[0].trim();
+        String property = parts.length == 0 || parts[0].isBlank() ? "createdAt" : parts[0].trim();
+        if (!SORTABLE.contains(property)) {
+            throw new BusinessException("Courses can be sorted by createdAt, totalEnrollments, avgRating or price",
+                    HttpStatus.BAD_REQUEST);
+        }
         Sort.Direction direction = parts.length > 1 && "asc".equalsIgnoreCase(parts[1].trim())
                 ? Sort.Direction.ASC
                 : Sort.Direction.DESC;

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.time.Clock;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -33,6 +34,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private final ObjectMapper objectMapper;
     private final Clock clock = Clock.systemUTC();
     private final Map<String, WindowCounter> counters = new ConcurrentHashMap<>();
+    private final AtomicLong lastSweep = new AtomicLong();
 
     @Override
     protected void doFilterInternal(
@@ -55,6 +57,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private boolean allow(RateLimitRule rule, HttpServletRequest request) {
         long now = clock.millis();
         long windowMillis = properties.resolvedWindow().toMillis();
+        dropFinishedWindows(now, windowMillis);
         String key = rule.name() + ":" + clientKey(request);
         WindowCounter counter = counters.computeIfAbsent(key, ignored -> new WindowCounter(now));
         synchronized (counter) {
@@ -67,6 +70,19 @@ public class RateLimitFilter extends OncePerRequestFilter {
         }
     }
 
+    /** Every client IP adds a counter, so finished ones are dropped once per window. */
+    private void dropFinishedWindows(long now, long windowMillis) {
+        long previous = lastSweep.get();
+        if (now - previous < windowMillis || !lastSweep.compareAndSet(previous, now)) {
+            return;
+        }
+        counters.values().removeIf(counter -> {
+            synchronized (counter) {
+                return now - counter.windowStartedAt >= windowMillis;
+            }
+        });
+    }
+
     private RateLimitRule ruleFor(HttpServletRequest request) {
         if (!properties.enabled()) {
             return null;
@@ -75,6 +91,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
         String method = request.getMethod();
         if (HttpMethod.POST.matches(method) && isPasswordResetWrite(path)) {
             return new RateLimitRule("password-reset", properties.safeResetPasswordLimit());
+        }
+        if (HttpMethod.POST.matches(method) && path.startsWith(Constants.AUTH_API_PREFIX + "/verify-email")) {
+            return new RateLimitRule("email-verification", properties.safeEmailVerificationLimit());
         }
         if (HttpMethod.POST.matches(method) && isAuthWrite(path)) {
             return new RateLimitRule("auth", properties.safeAuthLimit());
@@ -90,6 +109,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     private boolean isAuthWrite(String path) {
         return path.equals(Constants.AUTH_API_PREFIX + "/register")
+                || path.equals(Constants.AUTH_API_PREFIX + "/oauth2/exchange")
                 || path.equals(Constants.AUTH_API_PREFIX + "/login")
                 || path.equals(Constants.AUTH_API_PREFIX + "/refresh")
                 || path.equals(Constants.AUTH_API_PREFIX + "/forgot-password")

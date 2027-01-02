@@ -2,6 +2,10 @@ package com.example.skillora_platform.quiz;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.time.LocalDateTime;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,7 +39,11 @@ import com.example.skillora_platform.quiz.repository.QuestionRepository;
 import com.example.skillora_platform.quiz.repository.QuizAttemptAnswerOptionRepository;
 import com.example.skillora_platform.quiz.repository.QuizAttemptAnswerRepository;
 import com.example.skillora_platform.quiz.repository.QuizAttemptRepository;
+import com.example.skillora_platform.quiz.service.QuizAttemptService;
+import com.example.skillora_platform.quiz.service.QuizSubmissionService;
+import com.example.skillora_platform.quiz.dto.QuizSubmitRequest;
 import com.example.skillora_platform.quiz.repository.QuizRepository;
+import com.example.skillora_platform.support.InstructorFixtures;
 import com.example.skillora_platform.user.entity.Role;
 import com.example.skillora_platform.user.entity.RoleName;
 import com.example.skillora_platform.user.entity.User;
@@ -45,9 +53,11 @@ import com.example.skillora_platform.user.repository.PasswordResetTokenRepositor
 import com.example.skillora_platform.user.repository.RefreshTokenRepository;
 import com.example.skillora_platform.user.repository.RoleRepository;
 import com.example.skillora_platform.user.repository.UserProfileRepository;
+import com.example.skillora_platform.user.repository.EmailVerificationTokenRepository;
 import com.example.skillora_platform.user.repository.UserRepository;
 import com.example.skillora_platform.user.service.JwtService;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
@@ -76,6 +86,9 @@ class QuizSubmissionIntegrationTest {
     @Autowired private PasswordEncoder passwordEncoder;
     @Autowired private RoleRepository roleRepository;
     @Autowired private UserRepository userRepository;
+
+    @Autowired
+    private EmailVerificationTokenRepository emailVerificationTokenRepository;
     @Autowired private UserProfileRepository userProfileRepository;
     @Autowired private InstructorProfileRepository instructorProfileRepository;
     @Autowired private RefreshTokenRepository refreshTokenRepository;
@@ -95,6 +108,8 @@ class QuizSubmissionIntegrationTest {
     @Autowired private QuestionRepository questionRepository;
     @Autowired private AnswerOptionRepository answerOptionRepository;
     @Autowired private QuizAttemptRepository quizAttemptRepository;
+    @Autowired private QuizAttemptService attemptService;
+    @Autowired private QuizSubmissionService submissionService;
     @Autowired private QuizAttemptAnswerRepository quizAttemptAnswerRepository;
     @Autowired private QuizAttemptAnswerOptionRepository quizAttemptAnswerOptionRepository;
     @Autowired private NotificationRepository notificationRepository;
@@ -133,8 +148,9 @@ class QuizSubmissionIntegrationTest {
 
     @Test
     void shouldCreateUpdateAndEnforceQuizOwnership() throws Exception {
-        Long lessonId = createPublishedQuizCourse("Ownership Course");
-        JsonNode quiz = createSingleQuestionQuiz(lessonId, 2, instructorToken);
+        Long lessonId = createQuizCourse("Ownership Course");
+        JsonNode quiz = postJson("/api/v1/quizzes", singleQuizJson(lessonId, "Java Quiz", 2),
+                instructorToken, status().isCreated());
         Long quizId = quiz.at("/data/id").asLong();
 
         mockMvc.perform(put("/api/v1/quizzes/{id}", quizId)
@@ -151,11 +167,37 @@ class QuizSubmissionIntegrationTest {
                 .andExpect(jsonPath("$.data.title").value("Updated Quiz"))
                 .andExpect(jsonPath("$.data.questions", hasSize(1)))
                 .andExpect(jsonPath("$.data.questions[0].answerOptions[0].correct").value(true));
+
+        // Once reviewed, only an admin may change what learners are tested on.
+        publishCourse(quiz.at("/data/courseId").asLong(), instructorToken);
+        mockMvc.perform(put("/api/v1/quizzes/{id}", quizId)
+                        .header("Authorization", bearer(instructorToken))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(singleQuizJson(lessonId, "Swapped Quiz", 2)))
+                .andExpect(status().isConflict());
+        mockMvc.perform(put("/api/v1/quizzes/{id}", quizId)
+                        .header("Authorization", bearer(adminToken))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(singleQuizJson(lessonId, "Admin Quiz", 2)))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void shouldRefuseReviewWhileAQuizLessonHasNoQuiz() throws Exception {
+        Long lessonId = createQuizCourse("Unfinished Course");
+        Long courseId = courseRepository.findAll().get(0).getId();
+
+        mockMvc.perform(patch("/api/v1/courses/{id}/publish", courseId)
+                        .header("Authorization", bearer(instructorToken)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message", containsString("Quiz Lesson")));
+
+        createSingleQuestionQuiz(lessonId, 1, instructorToken);
     }
 
     @Test
     void shouldHideCorrectAnswersForStudentAndDenyNonEnrolledAccess() throws Exception {
-        Long lessonId = createPublishedQuizCourse("Access Quiz Course");
+        Long lessonId = createQuizCourse("Access Quiz Course");
         JsonNode quiz = createSingleQuestionQuiz(lessonId, 2, instructorToken);
         Long quizId = quiz.at("/data/id").asLong();
 
@@ -166,6 +208,10 @@ class QuizSubmissionIntegrationTest {
         Long courseId = quiz.at("/data/courseId").asLong();
         enroll(courseId, studentToken);
 
+        mockMvc.perform(get("/api/v1/quizzes/{id}", quizId)
+                        .header("Authorization", bearer(studentToken)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.questions", hasSize(0)));
+        startAttempt(quizId, studentToken);
         mockMvc.perform(get("/api/v1/quizzes/{id}", quizId)
                         .header("Authorization", bearer(studentToken)))
                 .andExpect(status().isOk())
@@ -181,7 +227,7 @@ class QuizSubmissionIntegrationTest {
 
     @Test
     void shouldDenyEnrolledStudentAccessToQuizOnUnpublishedLesson() throws Exception {
-        Long lessonId = createPublishedQuizCourse("Hidden Quiz Course", false);
+        Long lessonId = createQuizCourse("Hidden Quiz Course", false);
         JsonNode quiz = createSingleQuestionQuiz(lessonId, 2, instructorToken);
         Long quizId = quiz.at("/data/id").asLong();
         Long courseId = quiz.at("/data/courseId").asLong();
@@ -199,7 +245,7 @@ class QuizSubmissionIntegrationTest {
 
     @Test
     void shouldGradeAllQuestionTypesAndCompleteQuizLesson() throws Exception {
-        Long lessonId = createPublishedQuizCourse("Grading Course");
+        Long lessonId = createQuizCourse("Grading Course");
         JsonNode quiz = createFullQuiz(lessonId, 2, instructorToken);
         Long quizId = quiz.at("/data/id").asLong();
         Long courseId = quiz.at("/data/courseId").asLong();
@@ -208,7 +254,7 @@ class QuizSubmissionIntegrationTest {
         mockMvc.perform(post("/api/v1/quizzes/{id}/submit", quizId)
                         .header("Authorization", bearer(studentToken))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(correctSubmissionJson(quiz)))
+                        .content(withAttempt(quiz, correctSubmissionJson(quiz))))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.data.score").value(100.00))
                 .andExpect(jsonPath("$.data.passed").value(true))
@@ -226,7 +272,7 @@ class QuizSubmissionIntegrationTest {
 
     @Test
     void shouldEnforceMaxAttemptsAndReturnAttemptHistory() throws Exception {
-        Long lessonId = createPublishedQuizCourse("Attempts Course");
+        Long lessonId = createQuizCourse("Attempts Course");
         JsonNode quiz = createSingleQuestionQuiz(lessonId, 1, instructorToken);
         Long quizId = quiz.at("/data/id").asLong();
         Long courseId = quiz.at("/data/courseId").asLong();
@@ -235,7 +281,7 @@ class QuizSubmissionIntegrationTest {
         mockMvc.perform(post("/api/v1/quizzes/{id}/submit", quizId)
                         .header("Authorization", bearer(studentToken))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(wrongSingleSubmissionJson(quiz)))
+                        .content(withAttempt(quiz, wrongSingleSubmissionJson(quiz))))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.data.score").value(0.00))
                 .andExpect(jsonPath("$.data.passed").value(false));
@@ -247,42 +293,41 @@ class QuizSubmissionIntegrationTest {
                 .andExpect(jsonPath("$.data[0].attemptNo").value(1))
                 .andExpect(jsonPath("$.data[0].answers").doesNotExist());
 
-        mockMvc.perform(post("/api/v1/quizzes/{id}/submit", quizId)
-                        .header("Authorization", bearer(studentToken))
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(wrongSingleSubmissionJson(quiz)))
+        mockMvc.perform(post("/api/v1/quizzes/{id}/attempts/start", quizId)
+                        .header("Authorization", bearer(studentToken)))
                 .andExpect(status().isConflict());
     }
 
     @Test
     void shouldRejectUnknownQuestionAndOptionIds() throws Exception {
-        Long lessonId = createPublishedQuizCourse("Validation Course");
+        Long lessonId = createQuizCourse("Validation Course");
         JsonNode quiz = createSingleQuestionQuiz(lessonId, 2, instructorToken);
         Long quizId = quiz.at("/data/id").asLong();
         Long courseId = quiz.at("/data/courseId").asLong();
         Long questionId = quiz.at("/data/questions/0/id").asLong();
         enroll(courseId, studentToken);
+        Long attemptId = startAttempt(quizId, studentToken).at("/data/id").asLong();
 
         mockMvc.perform(post("/api/v1/quizzes/{id}/submit", quizId)
                         .header("Authorization", bearer(studentToken))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                { "answers": [{ "questionId": 999999, "selectedOptionIds": [1] }] }
-                                """))
+                                { "attemptId": %d, "answers": [{ "questionId": 999999, "selectedOptionIds": [1] }] }
+                                """.formatted(attemptId)))
                 .andExpect(status().isBadRequest());
 
         mockMvc.perform(post("/api/v1/quizzes/{id}/submit", quizId)
                         .header("Authorization", bearer(studentToken))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                { "answers": [{ "questionId": %d, "selectedOptionIds": [999999] }] }
-                                """.formatted(questionId)))
+                                { "attemptId": %d, "answers": [{ "questionId": %d, "selectedOptionIds": [999999] }] }
+                                """.formatted(attemptId, questionId)))
                 .andExpect(status().isBadRequest());
     }
 
     @Test
     void shouldDenyAttemptsForNonEnrolledStudent() throws Exception {
-        Long lessonId = createPublishedQuizCourse("History Access Course");
+        Long lessonId = createQuizCourse("History Access Course");
         JsonNode quiz = createSingleQuestionQuiz(lessonId, 2, instructorToken);
         Long quizId = quiz.at("/data/id").asLong();
 
@@ -291,27 +336,149 @@ class QuizSubmissionIntegrationTest {
                 .andExpect(status().isForbidden());
     }
 
-    private Long createPublishedQuizCourse(String title) throws Exception {
-        return createPublishedQuizCourse(title, true);
+    private JsonNode startAttempt(Long quizId, String accessToken) throws Exception {
+        return postJson("/api/v1/quizzes/" + quizId + "/attempts/start", "{}", accessToken, status().isOk());
     }
 
-    private Long createPublishedQuizCourse(String title, boolean lessonPublished) throws Exception {
+    private String withAttempt(JsonNode quiz, String raw) throws Exception {
+        var request = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(raw);
+        request.put("attemptId", startAttempt(quiz.at("/data/id").asLong(), studentToken).at("/data/id").asLong());
+        return objectMapper.writeValueAsString(request);
+    }
+
+    @Test
+    void shouldResumeOneTimedAttemptAndHideTextKeys() throws Exception {
+        Long lessonId = createQuizCourse("Timed TEXT course");
+        var body = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(fullQuizJson(lessonId, 2));
+        body.put("timeLimitMins", 5);
+        JsonNode quiz = createQuizAndPublish(objectMapper.writeValueAsString(body), instructorToken);
+        Long id = quiz.at("/data/id").asLong();
+        enroll(quiz.at("/data/courseId").asLong(), studentToken);
+        JsonNode first = startAttempt(id, studentToken);
+        JsonNode resumed = startAttempt(id, studentToken);
+        org.assertj.core.api.Assertions.assertThat(resumed.at("/data/id")).isEqualTo(first.at("/data/id"));
+        org.assertj.core.api.Assertions.assertThat(resumed.at("/data/deadlineAt")).isEqualTo(first.at("/data/deadlineAt"));
+        mockMvc.perform(get("/api/v1/quizzes/{id}", id).header("Authorization", bearer(studentToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.questionCount").value(4))
+                .andExpect(jsonPath("$.data.questions[3].answerOptions", hasSize(0)));
+        var before = quizAttemptRepository.findById(first.at("/data/id").asLong()).orElseThrow();
+        org.assertj.core.api.Assertions.assertThat(before.getDeadlineAt()).isEqualTo(before.getStartedAt().plusMinutes(5));
+        mockMvc.perform(put("/api/v1/quizzes/{id}", id).header("Authorization", bearer(instructorToken))
+                        .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(body)))
+                .andExpect(status().isConflict());
+        // An incorrect TEXT answer earns no credit; an options payload cannot impersonate a text response.
+        var submission = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(correctSubmissionJson(quiz));
+        submission.put("attemptId", before.getId());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) submission.at("/answers/3")).put("textAnswer", "wrong");
+        JsonNode result = postJson("/api/v1/quizzes/" + id + "/submit", objectMapper.writeValueAsString(submission),
+                studentToken, status().isCreated());
+        org.assertj.core.api.Assertions.assertThat(result.at("/data/score").decimalValue()).isEqualByComparingTo("80");
+        mockMvc.perform(put("/api/v1/quizzes/{id}", id).header("Authorization", bearer(instructorToken))
+                        .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(body)))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void shouldExpireAttemptConsumeQuotaAndNeverRecordLateAnswers() throws Exception {
+        JsonNode quiz = createSingleQuestionQuiz(createQuizCourse("Expiry course"), 1, instructorToken);
+        Long id = quiz.at("/data/id").asLong();
+        enroll(quiz.at("/data/courseId").asLong(), studentToken);
+        Long attemptId = startAttempt(id, studentToken).at("/data/id").asLong();
+        var attempt = quizAttemptRepository.findById(attemptId).orElseThrow();
+        attempt.setDeadlineAt(LocalDateTime.now().minusSeconds(1));
+        quizAttemptRepository.saveAndFlush(attempt);
+        var body = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(wrongSingleSubmissionJson(quiz));
+        body.put("attemptId", attemptId);
+        postJson("/api/v1/quizzes/" + id + "/submit", objectMapper.writeValueAsString(body), studentToken,
+                status().isConflict());
+        mockMvc.perform(get("/api/v1/quizzes/{id}/attempts", id).header("Authorization", bearer(studentToken)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].status").value("EXPIRED"))
+                .andExpect(jsonPath("$.data[0].submittedAt").doesNotExist());
+        postJson("/api/v1/quizzes/" + id + "/attempts/start", "{}", studentToken, status().isConflict());
+        org.assertj.core.api.Assertions.assertThat(quizAttemptAnswerRepository.count()).isZero();
+    }
+
+    @Test
+    void shouldRequireOwnedStartedAttemptAndValidateTextAnswers() throws Exception {
+        JsonNode quiz = createFullQuiz(createQuizCourse("Owned TEXT course"), 2, instructorToken);
+        Long id = quiz.at("/data/id").asLong();
+        Long courseId = quiz.at("/data/courseId").asLong();
+        enroll(courseId, studentToken);
+        enroll(courseId, otherStudentToken);
+        postJson("/api/v1/quizzes/" + id + "/submit", correctSubmissionJson(quiz), studentToken, status().isBadRequest());
+        String owned = withAttempt(quiz, correctSubmissionJson(quiz));
+        postJson("/api/v1/quizzes/" + id + "/submit", owned, otherStudentToken, status().isNotFound());
+        var body = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(owned);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) body.at("/answers/3")).put("textAnswer", " ");
+        postJson("/api/v1/quizzes/" + id + "/submit", objectMapper.writeValueAsString(body), studentToken,
+                status().isBadRequest());
+        org.assertj.core.api.Assertions.assertThat(quizAttemptAnswerRepository.count()).isZero();
+    }
+
+    @Test
+    void shouldSerializeConcurrentStartsAndDuplicateSubmissions() throws Exception {
+        JsonNode quiz = createFullQuiz(createQuizCourse("Concurrent quiz course"), 1, instructorToken);
+        Long id = quiz.at("/data/id").asLong();
+        Long enrollmentId = enroll(quiz.at("/data/courseId").asLong(), studentToken);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch start = new CountDownLatch(1);
+            var futures = java.util.stream.IntStream.range(0, 2).mapToObj(i -> executor.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Start timeout");
+                return attemptService.start(id, student.getEmail());
+            })).toList();
+            org.assertj.core.api.Assertions.assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            Long attemptId = futures.get(0).get(20, TimeUnit.SECONDS).getId();
+            org.assertj.core.api.Assertions.assertThat(futures.get(1).get(20, TimeUnit.SECONDS).getId()).isEqualTo(attemptId);
+            var body = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(correctSubmissionJson(quiz));
+            body.put("attemptId", attemptId);
+            QuizSubmitRequest request = objectMapper.treeToValue(body, QuizSubmitRequest.class);
+            var first = executor.submit(() -> submissionService.submit(id, request, student.getEmail()));
+            var second = executor.submit(() -> submissionService.submit(id, request, student.getEmail()));
+            org.assertj.core.api.Assertions.assertThat(first.get(20, TimeUnit.SECONDS).getScore())
+                    .isEqualByComparingTo("100");
+            org.assertj.core.api.Assertions.assertThat(second.get(20, TimeUnit.SECONDS).getId()).isEqualTo(attemptId);
+            org.assertj.core.api.Assertions.assertThat(quizAttemptRepository.countByEnrollmentIdAndQuizId(enrollmentId, id))
+                    .isEqualTo(1);
+            org.assertj.core.api.Assertions.assertThat(quizAttemptAnswerRepository.count()).isEqualTo(4);
+        } finally {
+            executor.shutdownNow();
+            org.assertj.core.api.Assertions.assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private Long createQuizCourse(String title) throws Exception {
+        return createQuizCourse(title, true);
+    }
+
+    /** A draft course; it can be published once its quiz lesson has a quiz. */
+    private Long createQuizCourse(String title, boolean lessonPublished) throws Exception {
         Long categoryId = createCategory("Quiz", adminToken);
         Long courseId = createCourse(title, categoryId, instructorToken);
         Long sectionId = createSection(courseId, "Quiz Section", instructorToken);
         Long lessonId = createLesson(sectionId, "Quiz Lesson", "QUIZ", lessonPublished, instructorToken);
-        publishCourse(courseId, instructorToken);
+        if (!lessonPublished) {
+            createLesson(sectionId, "Visible Lesson", "TEXT", instructorToken);
+        }
         return lessonId;
     }
 
     private JsonNode createSingleQuestionQuiz(Long lessonId, int maxAttempts, String accessToken) throws Exception {
-        return postJson("/api/v1/quizzes", singleQuizJson(lessonId, "Java Quiz", maxAttempts),
-                accessToken, status().isCreated());
+        return createQuizAndPublish(singleQuizJson(lessonId, "Java Quiz", maxAttempts), accessToken);
     }
 
     private JsonNode createFullQuiz(Long lessonId, int maxAttempts, String accessToken) throws Exception {
-        return postJson("/api/v1/quizzes", fullQuizJson(lessonId, maxAttempts),
-                accessToken, status().isCreated());
+        return createQuizAndPublish(fullQuizJson(lessonId, maxAttempts), accessToken);
+    }
+
+    private JsonNode createQuizAndPublish(String json, String accessToken) throws Exception {
+        JsonNode quiz = postJson("/api/v1/quizzes", json, accessToken, status().isCreated());
+        publishCourse(quiz.at("/data/courseId").asLong(), accessToken);
+        return quiz;
     }
 
     private Long enroll(Long courseId, String accessToken) throws Exception {
@@ -515,6 +682,7 @@ class QuizSubmissionIntegrationTest {
     private String wrongSingleSubmissionJson(JsonNode quiz) {
         return """
                 {
+                    "attemptId": 0,
                     "answers": [
                         { "questionId": %d, "selectedOptionIds": [%d] }
                     ]
@@ -535,7 +703,7 @@ class QuizSubmissionIntegrationTest {
                 .emailVerified(true)
                 .roles(new HashSet<>(Set.of(role)))
                 .build();
-        return userRepository.save(user);
+        return InstructorFixtures.approveIfInstructor(instructorProfileRepository, userRepository.save(user));
     }
 
     private String token(User user) {
@@ -570,6 +738,7 @@ class QuizSubmissionIntegrationTest {
         refreshTokenRepository.deleteAll();
         instructorProfileRepository.deleteAll();
         userProfileRepository.deleteAll();
+        emailVerificationTokenRepository.deleteAll();
         userRepository.deleteAll();
     }
 }

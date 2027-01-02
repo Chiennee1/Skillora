@@ -2,279 +2,164 @@
 
 import * as React from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Check, CheckCircle2, CircleAlert, History, RefreshCw, X } from "lucide-react";
+import { Clock, HelpCircle, Target } from "lucide-react";
 import { toast } from "sonner";
 
+import { Mascot } from "@/components/art";
 import { AppShell } from "@/components/app-shell";
-import { EmptyState, ErrorState, PageSkeleton } from "@/components/data-state";
+import { ErrorState, PageSkeleton } from "@/components/data-state";
 import { PageHeader } from "@/components/page-header";
+import { Alert, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Skeleton } from "@/components/ui/skeleton";
+import { QuizAttemptForm } from "@/features/learner/quiz-attempt-form";
 import { practiceApi } from "@/lib/api";
 import { formatDate } from "@/lib/format";
+import { celebrate } from "@/lib/motion";
 import { queryKeys } from "@/lib/query-keys";
-import { cn } from "@/lib/utils";
 import type { QuizAttempt } from "@/lib/types";
 
+function AttemptBadge({ attempt }: { attempt: QuizAttempt }) {
+  if (attempt.status === "IN_PROGRESS") return <Badge>In progress</Badge>;
+  if (attempt.status === "EXPIRED") return <Badge variant="secondary">Expired</Badge>;
+  return attempt.passed ? <Badge variant="mint">Passed</Badge> : <Badge variant="destructive">Failed</Badge>;
+}
+
 export function QuizPage({ quizId }: { quizId: number }) {
-  const [answers, setAnswers] = React.useState<Record<number, number[]>>({});
-  const [showResults, setShowResults] = React.useState<QuizAttempt | null>(null);
-
-  const quiz = useQuery({
-    queryKey: queryKeys.quiz(quizId),
-    queryFn: () => practiceApi.getQuiz(quizId),
-  });
-
+  const [selected, setSelected] = React.useState<QuizAttempt | null>(null);
+  const quiz = useQuery({ queryKey: queryKeys.quiz(quizId), queryFn: () => practiceApi.getQuiz(quizId) });
   const attempts = useQuery({
-    queryKey: queryKeys.quizAttempts(quizId),
-    queryFn: () => practiceApi.getAttempts(quizId),
-    retry: false,
+    queryKey: queryKeys.quizAttempts(quizId), queryFn: () => practiceApi.getAttempts(quizId), retry: false,
   });
-
-  const submit = useMutation({
-    mutationFn: () =>
-      practiceApi.submitQuiz(
-        quizId,
-        Object.entries(answers).map(([questionId, selectedOptionIds]) => ({
-          questionId: Number(questionId),
-          selectedOptionIds,
-        })),
-      ),
-    onSuccess: (data: QuizAttempt) => {
-      toast.success("Quiz submitted");
-      setShowResults(data);
-      attempts.refetch();
+  const start = useMutation({
+    mutationFn: () => practiceApi.startQuiz(quizId),
+    onSuccess: async (attempt) => {
+      setSelected(attempt);
+      await Promise.all([quiz.refetch(), attempts.refetch()]);
     },
     onError: (error) => toast.error((error as Error).message),
   });
+  const finish = (attempt: QuizAttempt) => {
+    setSelected(attempt);
+    attempts.refetch();
+    if (attempt.status === "EXPIRED") quiz.refetch();
+    if (attempt.passed) celebrate();
+    window.scrollTo({ top: 0 });
+  };
 
-  const quizData = quiz.data;
+  const data = quiz.data;
   const attemptList = attempts.data ?? [];
-  const totalQuestions = quizData?.questions?.length ?? 0;
-  const resultByQuestion = React.useMemo(() => {
-    const map = new Map<number, NonNullable<QuizAttempt["answers"]>[number]>();
-    showResults?.answers?.forEach((answer) => map.set(answer.questionId, answer));
-    return map;
-  }, [showResults]);
-  const answeredQuestionCount =
-    quizData?.questions?.filter((question) => (answers[question.id] ?? []).length > 0).length ?? 0;
-  const canSubmit = totalQuestions > 0 && answeredQuestionCount === totalQuestions;
-
-  const handleCheckboxChange = (questionId: number, optionId: number, checked: boolean) => {
-    if (showResults) return;
-
-    setAnswers((current) => {
-      const existing = current[questionId] ?? [];
-      return {
-        ...current,
-        [questionId]: checked
-          ? [...existing, optionId]
-          : existing.filter((id) => id !== optionId),
-      };
-    });
-  };
-
-  const handleRetake = () => {
-    setShowResults(null);
-    setAnswers({});
-  };
+  const current = selected ?? attemptList.find((attempt) => attempt.status === "IN_PROGRESS");
+  const inProgress = current?.status === "IN_PROGRESS";
+  const maxReached = data?.maxAttempts != null && attemptList.length >= data.maxAttempts;
+  const questionCount = data?.questionCount ?? data?.questions?.length ?? 0;
 
   return (
     <AppShell>
-      <div className="max-w-[1280px] mx-auto space-y-4">
-        {quiz.isLoading ? <PageSkeleton rows={5} /> : null}
-        {quiz.isError ? (
-          <ErrorState
-            message={(quiz.error as Error).message}
-            onRetry={() => quiz.refetch()}
-          />
-        ) : null}
-
-        {quizData ? (
-          <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
-            <section className="space-y-4">
-              <PageHeader
-                title={quizData.title}
-                description={quizData.description ?? "Complete all questions below."}
-              />
-
-              {/* If quiz has no questions */}
-              {totalQuestions === 0 ? (
-                <EmptyState title="No questions" message="This quiz has no questions yet." />
+      {quiz.isLoading ? <PageSkeleton rows={5} /> : null}
+      {quiz.isError ? <ErrorState message={quiz.error.message} onRetry={() => quiz.refetch()} /> : null}
+      {data ? (
+        <>
+          <PageHeader title={data.title} description={data.description ?? "Answer every question, then submit."} />
+          <div className="grid items-start gap-7 xl:grid-cols-[minmax(0,1fr)_290px]">
+            <section aria-label="Quiz" className="grid gap-6">
+              {current?.status === "EXPIRED" ? (
+                <Alert variant="destructive">
+                  <Clock aria-hidden="true" />
+                  <AlertTitle>Time is up. This attempt counts toward your limit.</AlertTitle>
+                </Alert>
               ) : null}
 
-              {/* Quiz Result Header Alert */}
-              {showResults ? (
-                <Card className={cn(
-                  "border rounded-[--radius-card] overflow-hidden",
-                  showResults.passed 
-                    ? "border-emerald-500/35 bg-emerald-500/5 dark:bg-emerald-500/10" 
-                    : "border-destructive/35 bg-destructive/5 dark:bg-destructive/10"
-                )}>
-                  <CardContent className="flex flex-col sm:flex-row items-center justify-between gap-4 p-5">
-                    <div className="space-y-1 text-center sm:text-left">
-                      <h3 className="font-extrabold text-lg flex items-center justify-center sm:justify-start gap-2">
-                        {showResults.passed ? (
-                          <>
-                            <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-                            <span className="text-emerald-600 dark:text-emerald-400">Quiz Completed!</span>
-                          </>
-                        ) : (
-                          <>
-                            <CircleAlert className="h-5 w-5 text-destructive" />
-                            <span className="text-destructive">Quiz Failed</span>
-                          </>
-                        )}
-                      </h3>
-                      <p className="text-xs font-semibold text-muted-foreground/90">
-                        Final Score: <span className="font-extrabold text-foreground">{showResults.score}</span> / 100
-                        &bull; Required: {quizData.passingScore ?? 80}
-                      </p>
-                    </div>
-                    <Button onClick={handleRetake} className="font-bold text-xs h-9 rounded-[--radius-button]">
-                      <RefreshCw className="mr-2 h-3.5 w-3.5" />
-                      Retake Quiz
-                    </Button>
-                  </CardContent>
-                </Card>
-              ) : null}
-
-              {/* Questions list */}
-              {quizData.questions?.map((question, index) => {
-                const options = question.answerOptions ?? question.options ?? [];
-                const userSelected = answers[question.id] ?? [];
-                const result = resultByQuestion.get(question.id);
-                
-                return (
-                  <Card
-                    key={question.id}
-                    className={cn(
-                      "border border-border/60 rounded-[--radius-card] shadow-[0_1px_3px_0_rgba(0,0,0,0.01)] transition-colors duration-200",
-                      result
-                        ? result.correct
-                          ? "border-emerald-500/35 bg-emerald-500/5 dark:bg-emerald-500/10"
-                          : "border-destructive/35 bg-destructive/5 dark:bg-destructive/10"
-                        : undefined
-                    )}
-                  >
-                    <CardHeader className="pb-3">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <CardTitle className="text-sm font-bold text-foreground">
-                          Question {index + 1}: {question.content ?? question.text}
-                        </CardTitle>
-                        {result ? (
-                          <Badge variant={result.correct ? "default" : "destructive"} className="text-[10px] font-bold border-none px-2 py-0.5">
-                            {result.correct ? "Correct" : "Incorrect"}
-                            {result.pointsEarned !== undefined && result.pointsEarned !== null
-                              ? ` - ${result.pointsEarned} pts`
-                              : ""}
-                          </Badge>
-                        ) : null}
+              {!inProgress ? (
+                <div className="sticker sticker-lilac flex flex-wrap items-center gap-x-7 gap-y-5 p-6">
+                  <Mascot
+                    who="owl"
+                    mood={current?.status === "SUBMITTED" ? (current.passed ? "celebrating" : "sad") : "thinking"}
+                    className="w-32 max-sm:mx-auto"
+                  />
+                  <div className="min-w-0 flex-1 basis-60">
+                    {current?.status === "SUBMITTED" ? (
+                      <div className="mb-4">
+                        <h2 className="text-2xl font-extrabold">{current.passed ? "Quiz Completed!" : "Quiz Failed"}</h2>
+                        <p className="mt-1 text-[15px]">
+                          You scored <b className="font-extrabold">{current.score} out of 100</b>.
+                        </p>
                       </div>
-                    </CardHeader>
-                    <CardContent className="grid gap-2">
-                      {options.map((option) => {
-                        const isChecked = userSelected.includes(option.id);
-                        let optionStyle = "border-border/60 bg-card/40 hover:bg-muted/30";
-                        if (isChecked) {
-                          optionStyle = "border-primary bg-primary/5 hover:bg-primary/5";
-                        }
-                        if (showResults && isChecked) {
-                          optionStyle = result?.correct
-                            ? "border-emerald-500 bg-emerald-500/10 hover:bg-emerald-500/10"
-                            : "border-destructive bg-destructive/10 hover:bg-destructive/10";
-                        }
-
-                        return (
-                          <label
-                            key={option.id}
-                            className={cn(
-                              "flex min-h-11 cursor-pointer items-center gap-3 rounded-[--radius-input] border p-3 text-xs font-semibold text-muted-foreground/90 transition-all duration-200 active:scale-[0.99] select-none",
-                              optionStyle
-                            )}
-                          >
-                            <Checkbox
-                              checked={isChecked}
-                              disabled={Boolean(showResults)}
-                              onCheckedChange={(checked) =>
-                                handleCheckboxChange(question.id, option.id, Boolean(checked))
-                              }
-                              className="data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground border-border/70"
-                            />
-                            <span className="flex-1 text-foreground leading-relaxed">{option.content ?? option.text}</span>
-                            {showResults && isChecked && result?.correct ? (
-                              <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                            ) : null}
-                            {showResults && isChecked && result?.correct === false ? (
-                              <X className="h-4 w-4 text-destructive shrink-0" />
-                            ) : null}
-                          </label>
-                        );
-                      })}
-                    </CardContent>
-                  </Card>
-                );
-              })}
-
-              {!showResults && totalQuestions > 0 ? (
-                <div className="space-y-2 pt-2">
-                  <Button
-                    size="lg"
-                    disabled={submit.isPending || !canSubmit}
-                    onClick={() => submit.mutate()}
-                    className="font-bold text-xs h-10 rounded-[--radius-button] px-6"
-                  >
-                    Submit Quiz
-                  </Button>
-                  {!canSubmit ? (
-                    <p className="text-xs text-muted-foreground/80 font-medium">
-                      Please answer all {totalQuestions} question{totalQuestions !== 1 ? "s" : ""} before submitting.
-                    </p>
-                  ) : null}
+                    ) : null}
+                    <ul className="grid gap-2 text-[15px] font-medium">
+                      <li className="flex items-center gap-2.5">
+                        <HelpCircle aria-hidden="true" className="size-[18px]" /> {questionCount} {questionCount === 1 ? "question" : "questions"}
+                      </li>
+                      <li className="flex items-center gap-2.5">
+                        <Target aria-hidden="true" className="size-[18px]" /> Score {data.passScore ?? data.passingScore ?? 70}% or more to pass
+                      </li>
+                      <li className="flex items-center gap-2.5">
+                        <Clock aria-hidden="true" className="size-[18px]" />
+                        {data.timeLimitMins ? `${data.timeLimitMins} minutes per attempt` : "No time limit"}
+                      </li>
+                    </ul>
+                    <Button
+                      size="lg"
+                      className="mt-5"
+                      onClick={() => start.mutate()}
+                      disabled={start.isPending || attempts.isLoading || attempts.isError || maxReached || questionCount === 0}
+                    >
+                      {attemptList.length > 0 ? "Retake Quiz" : "Start Quiz"}
+                    </Button>
+                    {maxReached ? <p className="mt-3 text-sm font-medium">You have used all {data.maxAttempts} attempts.</p> : null}
+                    {!attemptList.length && data.timeLimitMins ? (
+                      <p className="mt-3 text-[13px] text-muted-foreground">
+                        The timer starts when you press Start Quiz. It keeps running if you reload the page.
+                      </p>
+                    ) : null}
+                  </div>
                 </div>
+              ) : null}
+
+              {current && current.status !== "EXPIRED" && ((data.questions?.length ?? 0) > 0 || current.status === "SUBMITTED") ? (
+                <QuizAttemptForm key={current.id} quiz={data} attempt={current} onFinish={finish} />
               ) : null}
             </section>
 
-            <aside className="space-y-4">
-              <Card className="border border-border/60 rounded-[--radius-card] shadow-[0_1px_3px_0_rgba(0,0,0,0.01)]">
-                <CardHeader className="pb-3">
-                  <CardTitle className="text-xs font-bold text-foreground flex items-center gap-2">
-                    <History className="h-4 w-4 text-muted-foreground" />
-                    Attempt History
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  {attempts.isLoading ? <PageSkeleton rows={2} /> : null}
-                  {attemptList.length === 0 && attempts.isSuccess ? (
-                    <p className="text-xs text-muted-foreground/70">No attempts made yet.</p>
-                  ) : null}
+            <Card size="sm">
+              <CardHeader>
+                <CardTitle>
+                  <h2>Your attempts</h2>
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                {attempts.isLoading ? <Skeleton className="h-12" /> : null}
+                {attempts.isError ? (
+                  <div className="grid justify-items-start gap-3">
+                    <p>{attempts.error.message}</p>
+                    <Button size="sm" variant="outline" onClick={() => attempts.refetch()}>
+                      Retry
+                    </Button>
+                  </div>
+                ) : null}
+                {attempts.isSuccess && !attemptList.length ? <p className="text-muted-foreground">You have not tried this quiz yet.</p> : null}
+                <ul>
                   {attemptList.map((attempt) => (
-                    <div key={attempt.id} className="rounded-lg border border-border/50 p-3 text-xs space-y-1.5 bg-muted/10">
-                      <div className="flex justify-between items-center">
-                        <span className="font-bold text-foreground">
-                          Attempt {attempt.attemptNo ?? attempt.id}
-                        </span>
-                        <Badge variant={attempt.passed ? "default" : "secondary"} className={cn(
-                          "text-[9px] font-bold px-1.5 py-0 border-none",
-                          attempt.passed ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" : "bg-muted text-muted-foreground"
-                        )}>
-                          {attempt.passed ? "Passed" : "Failed"}
-                        </Badge>
+                    <li key={attempt.id} className="dashed-rule grid gap-1 py-3 first:border-t-0 first:pt-0 last:pb-0">
+                      <div className="flex items-center justify-between gap-2 font-extrabold">
+                        <span>Attempt {attempt.attemptNo ?? attempt.id}</span>
+                        <AttemptBadge attempt={attempt} />
                       </div>
-                      <div className="flex justify-between text-[11px] text-muted-foreground/80 font-semibold">
-                        <span>Score: {attempt.score ?? 0}%</span>
-                        <span>{formatDate(attempt.submittedAt)}</span>
-                      </div>
-                    </div>
+                      {attempt.status === "SUBMITTED" ? (
+                        <p className="text-[13px] text-muted-foreground">
+                          Score {attempt.score ?? 0}%, {formatDate(attempt.submittedAt)}
+                        </p>
+                      ) : null}
+                    </li>
                   ))}
-                </CardContent>
-              </Card>
-            </aside>
+                </ul>
+              </CardContent>
+            </Card>
           </div>
-        ) : null}
-      </div>
+        </>
+      ) : null}
     </AppShell>
   );
 }

@@ -1,12 +1,11 @@
 package com.example.skillora_platform.enrollment.service;
 
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
+import java.util.Optional;
 
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,8 +25,8 @@ import com.example.skillora_platform.enrollment.repository.CourseCertificateRepo
 import com.example.skillora_platform.enrollment.repository.EnrollmentRepository;
 import com.example.skillora_platform.exception.BusinessException;
 import com.example.skillora_platform.exception.ResourceNotFoundException;
-import com.example.skillora_platform.notification.event.CourseEnrolledEvent;
 import com.example.skillora_platform.user.entity.User;
+import com.example.skillora_platform.user.service.InstructorAccessService;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -41,7 +40,9 @@ public class EnrollmentService {
     private final CourseRepository courseRepository;
     private final CourseCertificateRepository courseCertificateRepository;
     private final CoursePermissionService permissionService;
-    private final ApplicationEventPublisher eventPublisher;
+    private final EnrollmentAccessService enrollmentAccessService;
+    private final CompletionEligibilityService eligibilityService;
+    private final InstructorAccessService instructorAccessService;
 
     @Transactional
     public EnrollmentResponse enroll(Long courseId, String actorEmail) {
@@ -55,11 +56,16 @@ public class EnrollmentService {
             throw new BusinessException("Course is not published", HttpStatus.BAD_REQUEST);
         }
 
+        if (!instructorAccessService.canSell(course.getInstructor())) {
+            throw new BusinessException("Course is not open for new enrollments", HttpStatus.BAD_REQUEST);
+        }
+
         if (course.getInstructor().getId().equals(actor.getId())) {
             throw new BusinessException("Instructors cannot enroll in their own courses", HttpStatus.BAD_REQUEST);
         }
 
-        if (enrollmentRepository.existsByUserIdAndCourseId(actor.getId(), courseId)) {
+        if (enrollmentRepository.existsByUserIdAndCourseIdAndStatusNot(
+                actor.getId(), courseId, EnrollmentStatus.REFUNDED)) {
             throw new BusinessException("Already enrolled in this course", HttpStatus.CONFLICT);
         }
 
@@ -70,20 +76,8 @@ public class EnrollmentService {
             );
         }
 
-        Enrollment enrollment = Enrollment.builder()
-                .user(actor)
-                .course(course)
-                .status(EnrollmentStatus.ACTIVE)
-                .amountPaid(BigDecimal.ZERO)
-                .progressPercent(BigDecimal.ZERO)
-                .enrolledAt(LocalDateTime.now())
-                .build();
-        Enrollment saved = enrollmentRepository.save(enrollment);
-
-        course.setTotalEnrollments(course.getTotalEnrollments() + 1);
-        courseRepository.save(course);
-        eventPublisher.publishEvent(new CourseEnrolledEvent(saved.getId()));
-
+        Enrollment saved = enrollmentAccessService.grant(actor, course, null, BigDecimal.ZERO)
+                .orElseThrow(() -> new BusinessException("Already enrolled in this course", HttpStatus.CONFLICT));
         log.info("User {} enrolled in free course {}", actor.getId(), courseId);
         return toResponse(saved);
     }
@@ -104,11 +98,21 @@ public class EnrollmentService {
             enrollmentPage = enrollmentRepository.findByUserIdAndStatusOrderByEnrolledAtDesc(
                     actor.getId(), status, pageable);
         } else {
-            enrollmentPage = enrollmentRepository.findByUserIdOrderByEnrolledAtDesc(actor.getId(), pageable);
+            // Refunded courses are no longer the learner's; they are listed only when asked for by status.
+            enrollmentPage = enrollmentRepository.findByUserIdAndStatusNotOrderByEnrolledAtDesc(
+                    actor.getId(), EnrollmentStatus.REFUNDED, pageable);
         }
 
         Page<EnrollmentResponse> responsePage = enrollmentPage.map(this::toResponse);
         return PageResponse.from(responsePage);
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<EnrollmentResponse> myEnrollmentInCourse(Long courseId, String actorEmail) {
+        User actor = permissionService.requireActor(actorEmail);
+        return enrollmentRepository.findByUserIdAndCourseId(actor.getId(), courseId)
+                .filter(enrollment -> enrollment.getStatus() != EnrollmentStatus.REFUNDED)
+                .map(this::toResponse);
     }
 
     @Transactional(readOnly = true)
@@ -125,13 +129,16 @@ public class EnrollmentService {
         Enrollment enrollment = findEnrollment(enrollmentId);
         requireEnrollmentOwner(enrollment, actor);
 
-        if (enrollment.getStatus() != EnrollmentStatus.COMPLETED) {
+        if (enrollment.getStatus() != EnrollmentStatus.COMPLETED || !eligibilityService.assess(enrollment).eligible()) {
             throw new BusinessException("Course not yet completed", HttpStatus.BAD_REQUEST);
         }
 
         CourseCertificate certificate = courseCertificateRepository.findByEnrollmentId(enrollmentId)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Certificate not found for enrollment: " + enrollmentId));
+        if (certificate.getRevokedAt() != null) {
+            throw new BusinessException("Certificate has been revoked", HttpStatus.CONFLICT);
+        }
 
         return toCertificateResponse(certificate, enrollment);
     }

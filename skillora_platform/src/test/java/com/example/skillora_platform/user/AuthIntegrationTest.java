@@ -3,6 +3,7 @@ package com.example.skillora_platform.user;
 import java.util.HashSet;
 import java.util.Set;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -12,6 +13,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.ResultMatcher;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -27,6 +29,7 @@ import com.example.skillora_platform.user.repository.PasswordResetTokenRepositor
 import com.example.skillora_platform.user.repository.RefreshTokenRepository;
 import com.example.skillora_platform.user.repository.RoleRepository;
 import com.example.skillora_platform.user.repository.UserProfileRepository;
+import com.example.skillora_platform.user.repository.EmailVerificationTokenRepository;
 import com.example.skillora_platform.user.repository.UserRepository;
 
 import static org.hamcrest.Matchers.hasItem;
@@ -55,6 +58,9 @@ class AuthIntegrationTest {
     private UserRepository userRepository;
 
     @Autowired
+    private EmailVerificationTokenRepository emailVerificationTokenRepository;
+
+    @Autowired
     private RoleRepository roleRepository;
 
     @Autowired
@@ -80,12 +86,23 @@ class AuthIntegrationTest {
 
     @BeforeEach
     void setUp() {
+        cleanDatabase();
+    }
+
+    /** The H2 database is shared, so leftover tokens would block other classes from deleting users. */
+    @AfterEach
+    void tearDown() {
+        cleanDatabase();
+    }
+
+    private void cleanDatabase() {
         auditLogRepository.deleteAll();
         notificationRepository.deleteAll();
         passwordResetTokenRepository.deleteAll();
         refreshTokenRepository.deleteAll();
         instructorProfileRepository.deleteAll();
         userProfileRepository.deleteAll();
+        emailVerificationTokenRepository.deleteAll();
         userRepository.deleteAll();
     }
 
@@ -302,6 +319,34 @@ class AuthIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(loginJson("reset@example.com", "NewPassword@123")))
                 .andExpect(status().isOk());
+    }
+
+    @Test
+    void shouldInvalidateOtherResetLinksOnceOneIsUsed() throws Exception {
+        postJson("/api/v1/auth/register", registerJson("two.links@example.com", "Two Links", "STUDENT"),
+                status().isCreated());
+        String older = requestResetToken("two.links@example.com");
+        String newer = requestResetToken("two.links@example.com");
+
+        resetPassword(newer, "NewPassword@123").andExpect(status().isOk());
+        resetPassword(older, "Stolen@12345").andExpect(status().isUnauthorized());
+        resetPassword(newer, "Stolen@12345").andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(loginJson("two.links@example.com", "NewPassword@123")))
+                .andExpect(status().isOk());
+    }
+
+    private String requestResetToken(String email) throws Exception {
+        return postJson("/api/v1/auth/forgot-password", "{\"email\":\"" + email + "\"}", status().isOk())
+                .at("/data/resetToken").asText();
+    }
+
+    private ResultActions resetPassword(String token, String password) throws Exception {
+        return mockMvc.perform(post("/api/v1/auth/reset-password")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"token\":\"" + token + "\",\"password\":\"" + password + "\"}"));
     }
 
     @Test

@@ -1,8 +1,10 @@
 package com.example.skillora_platform.course;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import javax.crypto.Mac;
@@ -18,6 +20,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultMatcher;
 
@@ -37,6 +40,7 @@ import com.example.skillora_platform.course.repository.SectionRepository;
 import com.example.skillora_platform.course.service.BunnyStreamClient;
 import com.example.skillora_platform.notification.repository.NotificationRepository;
 import com.example.skillora_platform.quiz.repository.QuizRepository;
+import com.example.skillora_platform.support.InstructorFixtures;
 import com.example.skillora_platform.user.entity.Role;
 import com.example.skillora_platform.user.entity.RoleName;
 import com.example.skillora_platform.user.entity.User;
@@ -46,9 +50,11 @@ import com.example.skillora_platform.user.repository.PasswordResetTokenRepositor
 import com.example.skillora_platform.user.repository.RefreshTokenRepository;
 import com.example.skillora_platform.user.repository.RoleRepository;
 import com.example.skillora_platform.user.repository.UserProfileRepository;
+import com.example.skillora_platform.user.repository.EmailVerificationTokenRepository;
 import com.example.skillora_platform.user.repository.UserRepository;
 import com.example.skillora_platform.user.service.JwtService;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -99,6 +105,9 @@ class CourseIntegrationTest {
 
     @Autowired
     private UserRepository userRepository;
+
+    @Autowired
+    private EmailVerificationTokenRepository emailVerificationTokenRepository;
 
     @Autowired
     private UserProfileRepository userProfileRepository;
@@ -195,6 +204,12 @@ class CourseIntegrationTest {
         Long courseId = draftCourse.at("/data/id").asLong();
         mockMvc.perform(patch("/api/v1/courses/{id}/publish", courseId)
                         .header("Authorization", bearer(instructorToken)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message", containsString("published lesson")));
+        Long sectionId = createSection(courseId, "Module", instructorToken);
+        Long lessonId = createLesson(sectionId, "Intro", "TEXT", 60, false, instructorToken);
+        mockMvc.perform(patch("/api/v1/courses/{id}/publish", courseId)
+                        .header("Authorization", bearer(instructorToken)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.message").value("Course submitted for review"))
                 .andExpect(jsonPath("$.data.status").value("REVIEWING"));
@@ -202,6 +217,9 @@ class CourseIntegrationTest {
         mockMvc.perform(get("/api/v1/courses?search=spring"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.content", hasSize(0)));
+
+        // What the admin is reviewing must be what goes live.
+        shouldRefuseInstructorEdits(courseId, sectionId, lessonId, categoryId);
 
         mockMvc.perform(patch("/api/v1/admin/courses/{id}/approve", courseId)
                         .header("Authorization", bearer(adminToken)))
@@ -217,6 +235,36 @@ class CourseIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.title").value("Java Spring Boot"))
                 .andExpect(jsonPath("$.data.categories[0].id").value(categoryId.intValue()));
+        shouldRefuseInstructorEdits(courseId, sectionId, lessonId, categoryId);
+    }
+
+    private void shouldRefuseInstructorEdits(Long courseId, Long sectionId, Long lessonId, Long categoryId)
+            throws Exception {
+        String section = "{ \"title\": \"Swapped\", \"orderIndex\": 7 }";
+        for (var edit : List.of(
+                put("/api/v1/courses/{id}", courseId).content(courseJson("Swapped", categoryId)),
+                post("/api/v1/courses/{id}/sections", courseId).content(section),
+                put("/api/v1/sections/{id}", sectionId).content(section),
+                delete("/api/v1/sections/{id}", sectionId),
+                put("/api/v1/lessons/{id}", lessonId).content(lessonJson("Swapped", "TEXT", 60, false)),
+                delete("/api/v1/lessons/{id}", lessonId),
+                post("/api/v1/lessons/{id}/video/upload-url", lessonId).content(uploadJson()))) {
+            mockMvc.perform(edit.header("Authorization", bearer(instructorToken))
+                            .contentType(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isConflict());
+        }
+    }
+
+    @Test
+    void shouldRejectFractionalVndPrice() throws Exception {
+        Long categoryId = createCategory("Pricing", adminToken);
+        String json = courseJson("Priced", categoryId);
+        var course = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(json);
+        course.put("price", new BigDecimal("199999.50"));
+        course.remove("discountPrice");
+        postJson("/api/v1/courses", objectMapper.writeValueAsString(course), instructorToken, status().isBadRequest());
+        course.put("price", new BigDecimal("199999.00"));
+        postJson("/api/v1/courses", objectMapper.writeValueAsString(course), instructorToken, status().isCreated());
     }
 
     @Test
@@ -264,6 +312,18 @@ class CourseIntegrationTest {
                         .header("Authorization", bearer(instructorToken)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.content", hasSize(2)));
+        mockMvc.perform(get("/api/v1/courses/me").param("status", "PUBLISHED")
+                        .header("Authorization", bearer(instructorToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content", hasSize(0)));
+        mockMvc.perform(get("/api/v1/courses/me/counts").header("Authorization", bearer(instructorToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.DRAFT").value(2))
+                .andExpect(jsonPath("$.data.PUBLISHED").doesNotExist());
+        mockMvc.perform(get("/api/v1/courses/me/counts").header("Authorization", bearer(otherInstructorToken)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.DRAFT").doesNotExist());
+        mockMvc.perform(get("/api/v1/courses/me/counts")).andExpect(status().isForbidden());
 
         mockMvc.perform(put("/api/v1/courses/{id}", firstCourse.at("/data/id").asLong())
                         .header("Authorization", bearer(otherInstructorToken))
@@ -333,6 +393,52 @@ class CourseIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.totalLessons").value(1))
                 .andExpect(jsonPath("$.data.totalDurationSeconds").value(900));
+    }
+
+    @Test
+    void shouldPlaceNewSectionsAndLessonsAfterDeletedOnes() throws Exception {
+        Long categoryId = createCategory("Backend", adminToken);
+        Long courseId = createCourse("Ordering", categoryId, instructorToken, status().isCreated())
+                .at("/data/id").asLong();
+        Long sectionId = addWithoutPosition("/api/v1/courses/%d/sections".formatted(courseId), 0);
+        String lessons = "/api/v1/sections/%d/lessons".formatted(sectionId);
+        addWithoutPosition(lessons, 0);
+        Long lastLessonId = addWithoutPosition(lessons, 1);
+        deleteAsInstructor("/api/v1/lessons/" + lastLessonId);
+        Long lessonId = addWithoutPosition(lessons, 2);
+
+        // Leaving the position out of an update keeps it.
+        mockMvc.perform(put("/api/v1/lessons/{id}", lessonId)
+                        .header("Authorization", bearer(instructorToken))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"Renamed\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.orderIndex").value(2));
+
+        deleteAsInstructor("/api/v1/sections/" + sectionId);
+        addWithoutPosition("/api/v1/courses/%d/sections".formatted(courseId), 1);
+    }
+
+    private Long addWithoutPosition(String path, int expectedPosition) throws Exception {
+        JsonNode response = postJson(path, "{\"title\":\"Item\"}", instructorToken, status().isCreated());
+        assertThat(response.at("/data/orderIndex").asInt()).isEqualTo(expectedPosition);
+        return response.at("/data/id").asLong();
+    }
+
+    private void deleteAsInstructor(String path) throws Exception {
+        mockMvc.perform(delete(path).header("Authorization", bearer(instructorToken)))
+                .andExpect(status().isNoContent());
+    }
+
+    @Test
+    void shouldSortTheCatalogOnlyByPublicColumns() throws Exception {
+        for (String sort : new String[] {"createdAt,desc", "totalEnrollments,desc", "avgRating,desc", "price,asc",
+                "price,desc", ",", ""}) {
+            mockMvc.perform(get("/api/v1/courses").param("sort", sort)).andExpect(status().isOk());
+        }
+        for (String sort : new String[] {"foo", "instructor.passwordHash,asc", "instructor.email"}) {
+            mockMvc.perform(get("/api/v1/courses").param("sort", sort)).andExpect(status().isBadRequest());
+        }
     }
 
     @Test
@@ -461,7 +567,10 @@ class CourseIntegrationTest {
 
     @Test
     void shouldCreateBunnyUploadTicketAndPersistVideoWithoutSecretLeak() throws Exception {
-        when(bunnyStreamClient.createVideo(anyString())).thenReturn(new BunnyVideoCreated("video-guid-123"));
+        when(bunnyStreamClient.createVideo(anyString())).thenAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return new BunnyVideoCreated("video-guid-123");
+        });
         Long categoryId = createCategory("Backend", adminToken);
         Long courseId = createCourse("Video Course", categoryId, instructorToken, status().isCreated())
                 .at("/data/id").asLong();
@@ -775,7 +884,7 @@ class CourseIntegrationTest {
                 .emailVerified(true)
                 .roles(new HashSet<>(Set.of(role)))
                 .build();
-        return userRepository.save(user);
+        return InstructorFixtures.approveIfInstructor(instructorProfileRepository, userRepository.save(user));
     }
 
     private String token(User user) {
@@ -803,6 +912,7 @@ class CourseIntegrationTest {
         refreshTokenRepository.deleteAll();
         instructorProfileRepository.deleteAll();
         userProfileRepository.deleteAll();
+        emailVerificationTokenRepository.deleteAll();
         userRepository.deleteAll();
     }
 }

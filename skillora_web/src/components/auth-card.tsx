@@ -1,72 +1,63 @@
 import Link from "next/link";
+import { ArrowLeft } from "lucide-react";
 
+import { Doodle, Mascot, StickerBadge, type Character, type MascotMood } from "@/components/art";
 import { BrandLogo } from "@/components/brand-logo";
 import { ThemeToggle } from "@/components/theme-toggle";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 
 export function AuthCard({
   title,
   description,
   children,
   footer,
+  who = "pencil",
+  mood = "happy",
+  greeting = "Your next chapter starts here.",
 }: {
   title: string;
   description: string;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  who?: Character;
+  mood?: MascotMood;
+  greeting?: string;
 }) {
   return (
-    <main id="main-content" className="app-surface grid min-h-[100dvh] px-4 py-6 lg:grid-cols-[minmax(0,1fr)_520px] lg:p-6">
-      <div className="absolute right-4 top-4">
-        <ThemeToggle />
-      </div>
-
-      <section className="hidden min-h-[calc(100dvh-3rem)] overflow-hidden rounded-[--radius-panel] border border-border/70 bg-primary/10 p-10 shadow-[var(--premium-shadow)] lg:flex lg:flex-col lg:justify-between">
-        <Link href="/" className="w-fit">
-          <BrandLogo size="lg" variant="full" />
-        </Link>
-        <div className="max-w-2xl space-y-6">
-          <p className="text-sm font-semibold text-primary">Skillora marketplace</p>
-          <h1 className="max-w-[12ch] text-6xl font-black leading-[0.95] tracking-[-0.055em] text-balance">
-            Learn with a cleaner path.
-          </h1>
-          <p className="max-w-[52ch] text-base leading-7 text-muted-foreground">
-            Courses, practice, checkout, instructor publishing, and admin review stay in one focused learning platform.
-          </p>
+    <div className="flex min-h-[100dvh] flex-col">
+      <header className="border-b-2 border-stroke bg-card">
+        <div className="wrap flex h-[4.2rem] items-center gap-1 md:h-[5.1rem]">
+          <BrandLogo href="/" className="mr-auto" />
+          <ThemeToggle />
+          <Button asChild variant="ghost" className="px-3">
+            <Link href="/">
+              <ArrowLeft aria-hidden="true" /> <span className="max-sm:sr-only">All courses</span>
+            </Link>
+          </Button>
         </div>
-        <div className="grid max-w-xl grid-cols-3 gap-3 text-xs">
-          {["Catalog", "Practice", "Review"].map((item) => (
-            <div key={item} className="rounded-[--radius-card] border border-border/70 bg-background/70 p-4 font-semibold">
-              {item}
-            </div>
-          ))}
+      </header>
+      <main id="main-content" className="wrap flex flex-1 items-start justify-center py-6 md:items-center md:py-12">
+        <div className="no-peek sticker grid w-full max-w-[980px] md:grid-cols-2">
+          <aside
+            aria-hidden="true"
+            className="sticker-gold relative isolate flex items-center gap-3 overflow-hidden rounded-t-[16px] border-b-2 border-stroke bg-[#ffdc68] px-4 py-2 md:flex-col md:justify-center md:rounded-l-[19px] md:rounded-tr-none md:border-r-2 md:border-b-0 md:p-9 md:text-center"
+          >
+            <StickerBadge kind="plane" color="#fff" className="absolute top-[9%] left-[9%] w-[16%] -rotate-6 max-md:hidden" />
+            <Doodle kind="heart" color="#ff6b6b" className="absolute top-[13%] right-[9%] w-[11%] max-md:hidden" />
+            <Mascot who={who} mood={mood} className="w-28 md:w-[78%] md:max-w-[19rem]" />
+            <p className="text-lg leading-tight font-extrabold tracking-[-0.035em] md:mt-5 md:text-[1.7rem]">{greeting}</p>
+          </aside>
+          <section className="min-w-0 p-6 md:p-10">
+            <h1 className="text-3xl leading-tight font-extrabold tracking-[-0.045em]">{title}</h1>
+            <p className="mt-2 mb-6 text-[15px] leading-6 text-muted-foreground">{description}</p>
+            <noscript>
+              <p className="mb-4 text-sm text-destructive">Enable JavaScript in your browser to use this form.</p>
+            </noscript>
+            <div className="grid gap-5">{children}</div>
+            {footer ? <div className="dashed-rule mt-6 pt-5 text-sm leading-6 text-muted-foreground">{footer}</div> : null}
+          </section>
         </div>
-      </section>
-
-      <section className="flex min-h-[calc(100dvh-3rem)] items-center justify-center py-12 lg:py-0">
-        <div className="w-full max-w-md">
-          <Link href="/" className="mb-8 flex items-center justify-center gap-2.5 lg:hidden">
-            <BrandLogo size="md" variant="full" />
-          </Link>
-          <Card className="border-border/70 bg-card/92 shadow-[var(--premium-shadow)]">
-            <CardHeader className="text-center pb-2">
-              <CardTitle className="text-2xl font-black tracking-[-0.035em]">{title}</CardTitle>
-              <CardDescription className="text-sm leading-6">{description}</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-5 pt-2">
-              {children}
-              {footer ? (
-                <div className="border-t pt-5 text-center text-sm text-muted-foreground">
-                  {footer}
-                </div>
-              ) : null}
-            </CardContent>
-          </Card>
-          <p className="mt-6 text-center text-xs text-muted-foreground">
-            &copy; {new Date().getFullYear()} Skillora. All rights reserved.
-          </p>
-        </div>
-      </section>
-    </main>
+      </main>
+    </div>
   );
 }
